@@ -74,10 +74,65 @@ models are in flash.
   overlay loader HLE.
 - Status: all generated C passes `clang -fsyntax-only`. No runtime yet.
 
+## Runtime and board HLE (2026-12-21)
+
+Runtime = UltimateUJL's PS1 layer (cpu, bios HLE, mem/DMA/timers, gte, gpu + soft/rec backends, mdec, sio) with the
+console-game hooks removed, RAM widened to 4 MB, plus `boot.c` (does what the boot ROM does: copy 0x3e0000 bytes
+from program ROM 0x28000 to RAM 0x80010000, jump to the entry) and `board.c` (System 12 space). `unmapped.c` logs
+PS1 CD/SPU access (none seen so far). Probe: `build/cmake/ujlnow_probe roms/ujlnow -t SECS [-shot]`.
+
+Board map as the game uses it (main program addresses in parentheses):
+- 0x1f018000: watchdog kick (written in every busy loop). 0x1f008000 / 0x1f010000: board control, written 0.
+- 0x1f080000..0x1f083fff: sub-CPU shared RAM. Boot (8002b8cc): game writes 0x3163 to +0x3002, waits for 0x7601.
+  A 0x3163 written to +0x3000..+0x3fff is a request the sub-CPU clears when done (+0x3a00, +0x30f0, +0x306a,
+  +0x305e, +0x3078 so far). 8002c5c4 calibrates three analog channels by successive approximation (trial values
+  +0x3052/4/6, samples +0x307a/c/e). HLE acks requests at once.
+- Inputs: raw switch words at shared +0x3140 / +0x3142, active high, mapped by the {raw, logical} table at
+  8006a008 into records at 800a4d90 (14 bytes each: +2 prev, +4 current, +6 pressed, +8 released). Boot check
+  800347e4 -> "ERROR 03/04/05" (F_800346d0 draws them): raw 0x0004 in each word and 0x2000 in word 1 must be set
+  (connected-hardware sense lines, held set by the HLE); raw 0x1000 in word 1 skips the check.
+- Flash DMA (8002bd70, 8002bec4): 0x1f000000 = chip select (8/a/c/e for flash address bits 24..27, table
+  8001110c); writing (addr >> 16) & 0xff to 0x1f700000 + (addr & 0xffff) latches the address; DMA channel 5 to RAM
+  (started in mode 0 without the trigger bit) streams from it. Chip 0 = rom0 pair, chip 1 = rom1 pair. Transfers
+  are split at 16 MB. `UJL_FLASH_LOG=1` logs each latch.
+- 0x1f140000: AT28C16 EEPROM (2 KB operator settings), byte n at +2n; written and verified by readback (8002c0e4).
+- 0x1f7d8000: 16550-style UART, registers 2 bytes apart (+0 data, +6 LCR, +0xa LSR bit 5 = THR empty). The game
+  sends 4-byte packets (8002b758), first `55 00 00 00`; peer probably the cabinet I/O / guitar. Nothing received yet.
+- CD-XA daughterboard ("Xapcb", `cdxa.c`): an SH-2 with its own RAM, the CD drive (IDE) and XA audio.
+  0x1f7c0000..0x1f7cffff is SH-2 RAM (16-bit, big-endian: the main CPU writes byte 0 of each pair to +1). Bring-up
+  80040e00 (debug strings "SH2 Reset", "SH2 Trf Program", "SH2 Cram Boot", "SH2 Sram Boot", "Ready Wait"): upload
+  0x9000 bytes of SH-2 program (80042fac), status word 0x1f7c9000 = 0x16a, strobe 0x1f7d6002 -> wait for 0; set
+  0x1f7d601a, strobe -> wait for 0x317; write 0x530 -> wait for 0x7f6 (80042ee4 polls 768 frames). On failure it
+  retries 8 times ("Xapcb can't reboot") and the CD driver init 80042c9c never runs, which leaves the movie ring
+  pointer (gp+0x2f0) at 0, and a later ring clear wipes the program's jump table at 8001b06c.
+  `UJL_SH2_DUMP=path` saves the uploaded SH-2 program.
+  Command queue: 32 slots x 16 bytes at 0x1f7c90e4: +0 id, +2 command (1..27, issued by 80041524 / 800417d4),
+  +6/+8 params, +0xc u32 (halves swapped), +4 written last with a request code (0x1af3 most; 0x312b, 0x31be, 0x3300,
+  0x3500, 0x3505, 0x3b37, 0x3c83 ...). Poller 80041c98: +4 = 0x1af3 done (result read from mailbox fields such as
+  +0x62/+0x64/+0x6a/+0xb0), 0x1a42 error, 0 aborted, else pending. HLE completes every request at once and logs it
+  (`UJL_CDXA_LOG=1`). Seen at boot: cmd 12 (0x3b37), cmd 8 (0x3505), cmd 0 (0x3300, p6 = 8), cmd 3 (0x3500).
+  Files are named by path in the main program (`\MOVIE\NAMCO.IKI`, `\S1\ST1.XA`, ...) and resolved libcd-style
+  to BCD positions (80046910 = CdPosToInt).
+  Movie streaming: the IRQ callback 80045dc0 (registered at 80042cb8, IRQ 10) copies STR sectors the SH-2 left in
+  its RAM at 0x1f7c0000 + 0x800 k (header: +0 magic 0x0160, +2 channel & 0x7c00, +4 sector in frame, +6 sectors
+  per frame, +8 u32 frame) into a 64 x 2016-byte ring at 0x802efd98 for the MDEC player (80045a48, waited on by
+  8001fcf4).
+- 0x1f7d7000: XA board volume. 0x1f7f8000..: more board registers (written 0 at init, 80041434). 0x1f7e0000/+0xe:
+  accessed like ATAPI data/status. Not emulated yet.
+- DMA5 source follows the expansion-1 base 0x1f801000: 0x1f200000 = flash, 0x1f300000 = program ROM (8002bffc
+  reads the overlay directory at ROM 0xc0000 and packed overlays this way).
+- Resource loader 8001e56c: descriptor type 1 = dev-host PC file (PCopen retried forever), 2 = flash (8002bf78),
+  3 = flash + LZSS (8001dd1c alloc, 8002bffc read, 8001e06c unpack; the unpacker has no output bound).
+
+Status: boots through sub-CPU setup, flash loads, the CD-XA bring-up, EEPROM, UART, calibration and the hardware
+check, loads the menu overlay (ov00) and starts the first movie, then waits for movie sectors (8001fcf4). Next:
+HLE the board's CD side: ISO9660 lookup and sector reads from the CloneCD image, STR streaming into SH-2 RAM with
+IRQ 10, XA audio.
+
 ## To do
 
 1. Map overlay files 0..42 and flash files 0..25 to stages/modes; find the TIM archive holding `GUI_L/GUI_R`.
-2. Runtime: port UltimateUJL's runtime (cpu, bios HLE, mem, gpu, gte, spu) to the board; HLE the boot ROM (load
-   the 0x3e0000 image, jump to 0x80010000) rather than recompiling it.
+2. CD-XA board CD side (sector reads, movie streaming, XA audio), then
+   sub-CPU sound (C352 waves), UART peer, real input mapping, EEPROM persistence.
 3. System 12 hardware layer: memory map, flash bank switching, the board's CD (ATAPI?) interface, sound MCU link,
    I/O board (coins, test/service, guitar J/C and buttons). Use the bundled MAME build as the reference.

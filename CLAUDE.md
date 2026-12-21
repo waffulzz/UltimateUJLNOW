@@ -16,7 +16,7 @@ against a hand-written System 12 hardware layer, with enhancements on top. Headl
 The control scheme matches the console game, except that the cabinet guitar's **J** and **C** buttons (Joe / Chin)
 take the place of L and R. Glyph replacement and input mapping must keep that J/C ↔ L/R correspondence.
 
-Status: the recompiler generates C for the main program and all 43 overlays; no runtime, build system or tests yet. When you add them, follow the conventions of the
+Status: the game boots in the headless probe through its hardware checks and draws; see docs/ARCHITECTURE.md "Runtime and board HLE" for where it stops. No frontend or tests yet. When you add them, follow the conventions of the
 sister project (below) unless there's a reason to differ, and update this file with the real commands.
 `docs/ARCHITECTURE.md` is the running engineering notebook (board data map, addresses, to-do): read the relevant
 section before touching a subsystem and add a note when you learn something non-obvious.
@@ -27,10 +27,17 @@ The board ROMs are extracted (gitignored) to `roms/ujlnow/`, and one CloneCD ima
 
 ```bash
 bash tools/prepare.sh                                           # extract ROM images, analyze, generate C into build/gen
+cmake -S . -B build/cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++   # needs SDL3 (system package)
+cmake --build build/cmake                                        # ujlnow_probe (about 20 s)
+build/cmake/ujlnow_probe roms/ujlnow -t 15 -shot                 # headless run; shots in build/shots/tNNN.bmp
 python -I tools/romtool.py extract roms/ujlnow build/rom        # prog.bin, unpacked overlays ov/ovNN.bin, rom0/rom1.bin
 python -I tools/romtool.py dis build/rom/prog.bin bfc00000 bfc2131c 64   # disassemble (image, load base, addr, count)
 python -I tools/psxdisc.py ls "roms/cd/Samsung SH-224FB - CloneCD - UJL NOW - PLAYSTATION.img"
 ```
+
+Probe env vars: `PROBE_WATCH=lo,hi` (phys write-watch, `PROBE_WATCH_N`), `PROBE_STACK_AT=s1,s2`,
+`PROBE_RAMDUMP_AT=sec`, `PROBE_TURBO=1`, `UJL_BOARD_LOG=1` (every board access), `UJL_FLASH_LOG=1`. A missing
+function at a guest address goes in `tools/recomp/seeds.txt` (then `tools/prepare.sh` and rebuild).
 
 ## Hard rules
 

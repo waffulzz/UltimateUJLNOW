@@ -1,0 +1,2 @@
+# Extra function entry points for the UJL NOW! main program (one hex address per line)
+8004b7c8   # libetc startIntr: setjmp (8005b56c) return site; BIOS custom-exit-from-exception resumes here (v0=1)

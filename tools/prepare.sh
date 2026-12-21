@@ -8,6 +8,6 @@ ROMS="${1:-roms/ujlnow}"
 mkdir -p build/rom build/analysis
 "$PY" -I tools/romtool.py extract "$ROMS" build/rom > build/analysis/extract.txt
 "$PY" -I tools/recomp/analyze.py build/rom/main.bin --raw 80010000 80010000 \
-  --listing build/analysis/main.lst --json build/analysis/main.json
+  --seeds tools/recomp/seeds.txt --listing build/analysis/main.lst --json build/analysis/main.json
 "$PY" -I tools/recomp/gen.py build/rom/main.bin build/gen --raw 80010000 80010000 \
-  --overlays build/rom/ov 80311898
+  --seeds tools/recomp/seeds.txt --overlays build/rom/ov 80311898
