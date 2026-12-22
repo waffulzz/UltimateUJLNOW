@@ -1,0 +1,88 @@
+# Checks that need Apple Silicon runners, apart from the builds: those runners are often out of capacity, and a job that
+# never starts would otherwise fail the build run (and break the README's download links).
+name: Apple Silicon checks
+
+on:
+  workflow_run:
+    workflows: [Playable builds]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: apple-checks
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    name: macOS app on Apple Silicon
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: UltimateUJLNOW-macos-universal
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Open the setup screen of the packaged build
+        run: |
+          tar -xzf UltimateUJLNOW-macos-universal.tar.gz
+          cd UltimateUJLNOW-macos-universal
+          mkdir build
+          SDL_AUDIO_DRIVER=dummy UJL_SETUP_SHOTS=1 ./ujlnow & pid=$!
+          for i in $(seq 60); do kill -0 $pid 2>/dev/null || break; sleep 2; done
+          kill $pid 2>/dev/null || true
+          cat ujlnow.log
+          test -s build/setup_p3.bmp
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-macos-arm64
+          path: |
+            UltimateUJLNOW-macos-universal/build/*.bmp
+            UltimateUJLNOW-macos-universal/ujlnow.log
+          retention-days: 14
+
+  ios-simulator:
+    name: iOS simulator check
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: brew install ninja
+      - run: python3 -I tools/ci_recomp_bundle.py unpack
+      - name: Build
+        run: >-
+          cmake -S . -B build/ios-sim -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator27.2 -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DRECOMP_DIR="$PWD/build/gen_ci" && cmake --build build/ios-sim --target ujlnow
+      - name: Open the app and take a screenshot
+        timeout-minutes: 15
+        run: |
+          mkdir -p build/check
+          # not the Duo: its two displays make the screenshot command ask which one
+          runtime=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(k for k,v in d["devices"].items() if "iOS-27-2" in k and any(x["name"] == "iPhone 18 Pro" for x in v)))')
+          udid=$(xcrun simctl create UJLNOWCheck 'iPhone 18 Pro' "$runtime")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" build/ios-sim/UltimateUJLNOW.app
+          xcrun simctl launch "$udid" io.github.waffulzz.UltimateUJLNOW
+          sleep 30
+          docs=$(xcrun simctl get_app_container "$udid" io.github.waffulzz.UltimateUJLNOW data)/Documents
+          cp "$docs/ujlnow.log" build/check/ && cat build/check/ujlnow.log
+          xcrun simctl io "$udid" screenshot build/check/ios.png
+          xcrun simctl spawn "$udid" launchctl list | grep UltimateUJLNOW
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: check-ios-simulator
+          path: build/check/*
+          retention-days: 14

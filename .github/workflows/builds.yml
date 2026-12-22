@@ -1,5 +1,5 @@
 # Playable downloads, compiled from the generated C in ci/recomp.tar.gz. Players supply their own ROM set and CD.
-# Each build also opens its setup screen on the runner and keeps screenshots (the game itself needs the ROMs).
+# Each desktop build also opens its setup screen on the runner and keeps screenshots (the game itself needs the ROMs).
 name: Playable builds
 
 on:
@@ -31,11 +31,8 @@ jobs:
             os: ubuntu-24.04
             shell: bash
             python: python3
-          - platform: macos-arm64
-            os: macos-15
-            shell: bash
-            python: python3
-          - platform: macos-x64
+          # Both architectures in one build, on an Intel runner: the arm64 ones are often out of capacity
+          - platform: macos-universal
             os: macos-15-intel
             shell: bash
             python: python3
@@ -73,7 +70,8 @@ jobs:
         run: |
           repo_path="$PWD"
           if [ "$RUNNER_OS" = Windows ]; then repo_path="$(cygpath -m "$PWD")"; fi
-          cmake -S . -B build/playable -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          if [ "$RUNNER_OS" = macOS ]; then set -- "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"; fi
+          cmake -S . -B build/playable -G Ninja -DCMAKE_BUILD_TYPE=Release "$@" \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DRECOMP_DIR="$repo_path/build/gen_ci"
       - name: Build game
         run: |
@@ -85,6 +83,12 @@ jobs:
           if [ -f build/playable-build.log ]; then
             grep -E 'error:|undefined reference|ld: ' build/playable-build.log | head -20 | sed 's/^/::error::/' || true
           fi
+      - name: Check both Mac architectures
+        if: runner.os == 'macOS'
+        run: |
+          lipo -archs build/playable/ujlnow | tee build/lipo.log
+          grep -qw arm64 build/lipo.log && grep -qw x86_64 build/lipo.log
+          codesign -dv --arch arm64 build/playable/ujlnow
       - name: Open the setup screen
         run: |
           mkdir -p build/check/build
@@ -120,35 +124,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: UltimateUJLNOW-${{ matrix.platform }}
-          path: build/artifacts/*
-          if-no-files-found: error
-          retention-days: 90
-
-  macos-universal:
-    name: macos-universal
-    needs: desktop
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: UltimateUJLNOW-macos-*
-          path: build/mac-parts
-      - name: Merge arm64 and x86_64 into one universal binary
-        run: |
-          mkdir -p build/universal
-          for arch in arm64 x64; do tar -xzf build/mac-parts/UltimateUJLNOW-macos-$arch/*.tar.gz -C build/mac-parts/UltimateUJLNOW-macos-$arch; done
-          lipo -create build/mac-parts/UltimateUJLNOW-macos-arm64/UltimateUJLNOW-macos-arm64/ujlnow \
-            build/mac-parts/UltimateUJLNOW-macos-x64/UltimateUJLNOW-macos-x64/ujlnow -output build/universal/ujlnow
-          lipo -archs build/universal/ujlnow | tee build/lipo.log
-          grep -qw arm64 build/lipo.log && grep -qw x86_64 build/lipo.log
-      - name: Package game
-        run: python3 -I tools/package_build.py macos-universal --build build/universal --revision "${{ github.sha }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: UltimateUJLNOW-macos-universal
           path: build/artifacts/*
           if-no-files-found: error
           retention-days: 90
@@ -207,43 +182,3 @@ jobs:
         run: |
           echo '### iOS download' >> "$GITHUB_STEP_SUMMARY"
           echo 'The IPA is for physical arm64 devices. Sign it with your sideloading tool before installing; no Apple signing account is stored in CI. Then choose your own UJL NOW! ROM set and CD in the app.' >> "$GITHUB_STEP_SUMMARY"
-
-  ios-simulator:
-    name: iOS simulator check
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - run: brew install ninja
-      - run: python3 -I tools/ci_recomp_bundle.py unpack
-      - name: Build
-        run: >-
-          cmake -S . -B build/ios-sim -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator27.2 -DCMAKE_OSX_ARCHITECTURES=arm64
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-          -DRECOMP_DIR="$PWD/build/gen_ci" && cmake --build build/ios-sim --target ujlnow
-      - name: Open the app and take a screenshot
-        timeout-minutes: 15
-        run: |
-          mkdir -p build/check
-          # not the Duo: its two displays make the screenshot command ask which one
-          runtime=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(k for k,v in d["devices"].items() if "iOS-27-2" in k and any(x["name"] == "iPhone 18 Pro" for x in v)))')
-          udid=$(xcrun simctl create UJLNOWCheck 'iPhone 18 Pro' "$runtime")
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b
-          xcrun simctl install "$udid" build/ios-sim/UltimateUJLNOW.app
-          xcrun simctl launch "$udid" io.github.waffulzz.UltimateUJLNOW
-          sleep 30
-          docs=$(xcrun simctl get_app_container "$udid" io.github.waffulzz.UltimateUJLNOW data)/Documents
-          cp "$docs/ujlnow.log" build/check/ && cat build/check/ujlnow.log
-          xcrun simctl io "$udid" screenshot build/check/ios.png
-          xcrun simctl spawn "$udid" launchctl list | grep UltimateUJLNOW
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: check-ios-simulator
-          path: build/check/*
-          retention-days: 14
