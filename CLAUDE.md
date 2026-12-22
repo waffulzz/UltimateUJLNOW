@@ -29,7 +29,7 @@ The board ROMs are extracted (gitignored) to `roms/ujlnow/`, and one CloneCD ima
 
 ```bash
 bash tools/prepare.sh                                           # extract ROM images, analyze, generate C into build/gen
-cmake -S . -B build/cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++   # needs SDL3 (system package)
+cmake -S . -B build/cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++   # SDL3: submodule third_party/SDL (-DUJL_SYSTEM_SDL=ON = the system's)
 cmake --build build/cmake                                        # ujlnow (window) and ujlnow_probe (about 20 s)
 build/cmake/ujlnow roms/ujlnow   # (no ROMDIR = the setup screen's files)                                   # play: 5 coin (2 per credit), Enter start, Q/W = J/C,
                                                                  # S X Z A = triangle circle cross square, F11 fullscreen,
@@ -42,6 +42,9 @@ python -I tools/romtool.py extract roms/ujlnow build/rom        # prog.bin, unpa
 python -I tools/romtool.py dis build/rom/prog.bin bfc00000 bfc2131c 64   # disassemble (image, load base, addr, count)
 python -I tools/psxdisc.py ls "roms/cd/Samsung SH-224FB - CloneCD - UJL NOW - PLAYSTATION.img"
 ```
+
+After changing gen.py, analyze.py, mips.py, seeds or overrides: `tools/prepare.sh`, then `python -I tools/ci_recomp_bundle.py pack` and commit
+`ci/recomp.tar.gz` with it; the GitHub Actions builds (Windows, Linux, macOS, iOS; `ci/README.md`) reject a stale bundle.
 
 Probe options: `-shot`, `-wav` (build/probe.wav), `-video SEC N` (build/video.mp4 with -wav, needs ffmpeg), `-press T:button` (start select up down left right triangle
 circle cross square l1 r1 ..., `coin`; `p2:` prefix for player 2). Env vars: `PROBE_WATCH=lo,hi` (phys

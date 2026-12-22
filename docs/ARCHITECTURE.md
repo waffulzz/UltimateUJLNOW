@@ -431,3 +431,20 @@ the same offset (gen.py), or the wrong overlay's functions are chosen. Stage 1 r
 3. EEPROM persistence, test/service switches (+0x3380), UART peer.
 4. Map overlay files 0..42 and flash files 0..25 to stages/modes.
 5. Goals: check widescreen in every stage (Stages 1 to 3 seen so far).
+
+## Platforms (Windows, macOS, iOS)
+
+- **Threads:** the game runs on its own thread; the window, events, GL and ImGui stay on the main thread, which macOS,
+  iOS and Windows require. `host_vblank` (whichever guest thread is running) signals the main thread and waits while
+  `vblank_frame` does the whole frame, so the frontend can still touch any game state without locks.
+- **Files:** everything the frontend writes is relative to the working directory. `platform_data_dir()` (platform.h) says
+  where to go first: the program's folder on Windows and macOS, `~/.local/share/waffulzz/UltimateUJLNOW` in an
+  AppImage, Documents on iOS. Not with a ROM folder on the command line. The log is `ujlnow.log` there.
+- **Windows:** `assets/icon/ujlnow.manifest` makes the process code page UTF-8, so `fopen` takes SDL's UTF-8 paths.
+- **iOS** follows UltimateUJL (its docs/ARCHITECTURE.md, "iOS"): GLES 3.0 with rewritten shaders, the view's own
+  framebuffer and renderbuffer (`bind_window_fb`), no GL in the background (`lifecycle_watch`), paths stored relative
+  to Documents, document picker (`platform_ios.mm`). Picked ZIPs are imported from the app's tmp folder and deleted.
+  Defaults there: original textures, no MSAA, Auto resolution up to 2x (3x on a Mac), as measured for UltimateUJL.
+- **Touch controls** (`touch_pad.cpp`) are UltimateUJL's without L2, R2 and Select. The shoulder buttons say J and C, or
+  L and R while the console symbols are on.
+- **CI:** `ci/README.md`. The generated C is the committed `ci/recomp.tar.gz`.

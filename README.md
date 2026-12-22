@@ -12,8 +12,19 @@ No game data comes with it. The game reads your own arcade ROM set and CD image 
 
 ## Status
 
-Playable on Linux (desktop build): attract, title, mode select, Stage 1 and beyond, continue and game over, with
+Playable: attract, title, mode select, Stage 1 and beyond, continue and game over, with
 XA music and the arcade's sound effects. Work in progress.
+
+## Downloads
+
+Latest builds from GitHub Actions:
+[Windows](https://nightly.link/waffulzz/UltimateUJLNOW/workflows/builds/main/UltimateUJLNOW-windows-x64.zip) ·
+[macOS](https://nightly.link/waffulzz/UltimateUJLNOW/workflows/builds/main/UltimateUJLNOW-macos-universal.zip) ·
+[Linux](https://nightly.link/waffulzz/UltimateUJLNOW/workflows/builds/main/UltimateUJLNOW-linux-x64.zip) ·
+[iOS](https://nightly.link/waffulzz/UltimateUJLNOW/workflows/builds/main/UltimateUJLNOW-ios-arm64-unsigned.zip)
+(unsigned IPA: install it with a sideloading tool such as AltStore or Sideloadly)
+
+The macOS build is not notarized: the first time, right-click `Play UJL NOW.command` and choose Open.
 
 ## What you need
 
@@ -23,15 +34,15 @@ XA music and the arcade's sound effects. Work in progress.
 - Optional: an image of Um Jammer Lammy for PlayStation, from any region (Japan, USA, Europe). Its L and R button
   symbols then replace the cabinet's J and C.
 
-The setup screen asks for these the first time you start the game; Settings > Files changes them later. Building
-from source also needs the ROMs extracted to `roms/ujlnow/`.
+The setup screen asks for these the first time you start the game; Settings > Files changes them later. Regenerating
+the C from the ROMs (`tools/prepare.sh`) needs them extracted to `roms/ujlnow/`.
 
 ## Building
 
-Needs CMake, Ninja, Clang, Python 3 and SDL3.
+Needs CMake, Ninja, Clang and Python 3. SDL3 is a submodule (`git clone --recursive`).
 
 ```bash
-bash tools/prepare.sh
+bash tools/prepare.sh      # from your ROMs; or: python -I tools/ci_recomp_bundle.py unpack --output build/gen
 cmake -S . -B build/cmake -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 cmake --build build/cmake
 build/cmake/ujlnow
@@ -42,6 +53,7 @@ build/cmake/ujlnow
 - **Coins:** free play is on by default. Otherwise 5 inserts a coin.
 - **Start:** Enter. **J / C** (the guitar's Joe and Chin buttons, L and R on the console): Q / W.
   **Triangle, Circle, Cross, Square:** S, X, Z, A. Controllers work too.
+- **Touch (iOS):** on-screen buttons while no controller is connected; the menu button is at the top left.
 - **F1 / Esc:** settings (renderer, internal resolution, aspect ratio, volumes, guitar panning for two players, autoplay, credit text).
 - **Button symbols:** Settings > Game switches between J / C and the console's L / R (needs the PlayStation disc).
 - **Two players:** Settings > Controllers > Player 2 (a second controller by default, the keyboard, or Autoplay as

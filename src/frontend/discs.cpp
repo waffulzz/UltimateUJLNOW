@@ -18,6 +18,8 @@
 
 #include "imgui.h"
 #include "arcade_media.h"
+#include "platform.h"
+#include "touch_pad.h"
 
 extern "C" {
 bool disc_image_pvd(const char *path, uint8_t pvd[2048]);
@@ -165,11 +167,26 @@ RomCheck romset_check(const std::string &path) {
 }
 
 // ---------------------------------------------------------------- ujlnow.ini
+// iOS moves the app's data container when the app is reinstalled or updated, so paths inside Documents are stored
+// relative to it there.
+static std::string path_to_ini(const std::string &p) {
+#if UJL_IOS
+    if (!g_base_dir.empty() && p.compare(0, g_base_dir.size(), g_base_dir) == 0) return "./" + p.substr(g_base_dir.size());
+#endif
+    return p;
+}
+static std::string path_from_ini(const std::string &p) {
+#if UJL_IOS
+    if (p.compare(0, 2, "./") == 0) return g_base_dir + p.substr(2);
+#endif
+    return p;
+}
+
 DiscSetup discs_from_ini() {
     DiscSetup s;
-    s.roms = ini_get("arcade_roms");
-    s.cd = ini_get("arcade_cd");
-    s.console = ini_get("console_disc");
+    s.roms = path_from_ini(ini_get("arcade_roms"));
+    s.cd = path_from_ini(ini_get("arcade_cd"));
+    s.console = path_from_ini(ini_get("console_disc"));
     if (!is_dir(s.roms)) s.roms.clear();
     if (!is_file(s.cd)) s.cd.clear();
     if (!is_file(s.console)) s.console.clear();
@@ -177,9 +194,9 @@ DiscSetup discs_from_ini() {
 }
 
 void discs_to_ini(const DiscSetup &s) {
-    ini_set("arcade_roms", s.roms);
-    ini_set("arcade_cd", s.cd);
-    ini_set("console_disc", s.console);
+    ini_set("arcade_roms", path_to_ini(s.roms));
+    ini_set("arcade_cd", path_to_ini(s.cd));
+    ini_set("console_disc", path_to_ini(s.console));
 }
 
 // Look where people put them: this folder, the program's, two above it, and roms/ (the source tree's layout).
@@ -195,7 +212,7 @@ void discs_search(DiscSetup &s) {
     }
     std::vector<std::string> all;
     for (const std::string &x : dirs)
-        for (const char *sub : {"", "roms/", "roms/ujlnow/", "roms/cd/", "ujlnow/"})
+        for (const char *sub : {"", "roms/", "roms/ujlnow/", "roms/cd/", "ujlnow/", "Inbox/"})
             if (is_dir(x + sub) && std::find(all.begin(), all.end(), x + sub) == all.end()) all.push_back(x + sub);
     for (const std::string &x : all) {
         if (!s.roms.empty() && !s.cd.empty() && !s.console.empty()) return;
@@ -356,8 +373,8 @@ static void open_dialog(SDL_Window *win, int slot) {
     const std::string &cur = slot == SLOT_ROMS ? W.s.roms : slot == SLOT_CD ? W.s.cd : W.s.console;
     std::string start_dir = !cur.empty() ? dir_of(cur) : g_base_dir;
     if (!g_pick_mtx) g_pick_mtx = SDL_CreateMutex();
-    SDL_ShowOpenFileDialog(on_wizard_pick, (void *)(intptr_t)slot, win, slot == SLOT_ROMS ? roms : slot == SLOT_CD ? cd : console, 2,
-                           start_dir.c_str(), false);
+    platform_open_file_dialog(on_wizard_pick, (void *)(intptr_t)slot, win, slot == SLOT_ROMS ? roms : slot == SLOT_CD ? cd : console, 2,
+                              start_dir.c_str(), UJL_IOS && slot != SLOT_CONSOLE);   // iOS: the ten ROM files, or .cue + .bin
 }
 
 static void draw_path_status(const std::string &path) {
@@ -377,7 +394,7 @@ static void draw_slot(SDL_Window *win, int slot, const char *title, const char *
     ImGui::TextWrapped("%s", about);
     draw_path_status(path);
     if (ImGui::Button(path.empty() ? "Choose..." : "Change...")) open_dialog(win, slot);
-    if (slot == SLOT_ROMS) {
+    if (slot == SLOT_ROMS && platform_can_pick_folders()) {
         ImGui::SameLine();
         if (ImGui::Button("Choose folder...")) {
             if (!g_pick_mtx) g_pick_mtx = SDL_CreateMutex();
@@ -415,6 +432,8 @@ WizardResult wizard_draw(SDL_Window *win) {
             if (g_import->has_cd) set_msg(SLOT_CD, "Imported the arcade CD from the same ZIP.", false);
             else if (W.s.cd.empty()) set_msg(SLOT_CD, "That ZIP has only the ROM set. The CD image is still needed.", true);
         } else set_msg(g_import->slot, g_import->cancel.load() ? "Import cancelled." : g_import->error, true);
+        // iOS: a picked ZIP is the app's own temporary copy; one the player put in the app's folder is theirs
+        if (UJL_IOS && g_import->source.compare(0, g_base_dir.size(), g_base_dir) != 0) SDL_RemovePath(g_import->source.c_str());
         fprintf(stderr, "setup: import %s\n", g_import->ok ? g_import->has_cd ? "ok (ROMs + CD)" : "ok (ROMs)" : g_import->error.c_str());
         delete g_import;
         g_import = nullptr;
@@ -429,9 +448,12 @@ WizardResult wizard_draw(SDL_Window *win) {
 
     ImVec2 ds = ImGui::GetIO().DisplaySize;
     float fs = ImGui::GetFontSize();
-    ImVec2 size(std::min(fs * 56, ds.x - 48), std::min(fs * 44, ds.y - 48));
+    SDL_Rect sa{0, 0, (int)ds.x, (int)ds.y};   // clear of a phone's camera cutout; the whole window elsewhere
+    if (!SDL_GetWindowSafeArea(win, &sa) || sa.w <= 0 || sa.h <= 0) sa = SDL_Rect{0, 0, (int)ds.x, (int)ds.y};
+    const float margin = UJL_IOS ? 12.0f : 48.0f;
+    ImVec2 size(std::min(fs * 56, (float)sa.w - margin), std::min(fs * 44, (float)sa.h - margin));
     ImGuiCond cond = W.first_run ? ImGuiCond_Always : ImGuiCond_Appearing;
-    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), cond, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(ImVec2(sa.x + sa.w * 0.5f, sa.y + sa.h * 0.5f), cond, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(size, cond);
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
     if (W.first_run) flags |= ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
@@ -466,12 +488,28 @@ WizardResult wizard_draw(SDL_Window *win) {
         ImGui::Bullet(); ImGui::TextWrapped("Um Jammer Lammy for PlayStation, from any region: L and R button symbols "
                                             "in place of the cabinet guitar's J and C.");
         ImGui::Spacing();
+#if UJL_IOS
+        ImGui::TextWrapped("Choose the files on the next pages, which copies them into this app's folder, or copy them there "
+                           "yourself (Files app: On My iPhone/iPad > Ultimate UJL NOW, or Finder's file sharing). ZIPs are "
+                           "unpacked there (about 700 MB with the CD, and room for the ZIP itself meanwhile). All of this "
+                           "can be changed later in the menu (top left) > Files.");
+#else
         ImGui::TextWrapped("You can also drag files onto this window. Loose files are read where they are every time the "
                            "game starts, so keep them there. ZIPs are unpacked into the \"arcade\" folder next to the "
                            "settings (about 700 MB with the CD). All of this can be changed later in Settings (F1) > Files.");
+#endif
         break;
     case PAGE_ARCADE:
         ImGui::TextWrapped("Both are required. UJLNOW-CDMEDIA.zip adds the two together.");
+        if (UJL_IOS && ImGui::Button("Look in the app's folder")) {   // after copying files in with the Files app
+            discs_search(W.s);
+            if (W.s.roms.empty())
+                for (const std::string &n : names_in(g_base_dir))
+                    if (ext_of(n) == ".zip" && lower(n).find("ujlnow") != std::string::npos) { wizard_assign(SLOT_ROMS, g_base_dir + n); break; }
+            if (!g_import)
+                set_msg(SLOT_ROMS, W.s.complete() ? "Found the ROM set and the CD." : !W.s.roms.empty() ? "Found the ROM set, but not the CD." :
+                        !W.s.cd.empty() ? "Found the CD, but not the ROM set." : "Nothing found there yet.", !W.s.complete());
+        }
         draw_slot(win, SLOT_ROMS, "Arcade ROM set",
                   "Choose ujlnow.zip, UJLNOW-CDMEDIA.zip, or the folder with the ul1*.* board ROMs.", W.s.roms);
         draw_slot(win, SLOT_CD, "Arcade CD",
@@ -505,6 +543,7 @@ WizardResult wizard_draw(SDL_Window *win) {
         break;
     }
     }
+    touchpad_drag_scroll();
     ImGui::EndChild();
     ImGui::Separator();
     WizardResult res = WIZ_RUNNING;
@@ -517,7 +556,8 @@ WizardResult wizard_draw(SDL_Window *win) {
             W.focus = W.page > first_page ? Wizard::FOCUS_BACK : Wizard::FOCUS_PRIMARY;
         }
     } else if (W.first_run) {
-        if (big_button("Quit")) res = WIZ_QUIT;
+        if (UJL_IOS) ImGui::Dummy(ImVec2(0, 0));   // iOS apps don't quit themselves
+        else if (big_button("Quit")) res = WIZ_QUIT;
     } else if (big_button("Cancel") || pad_back) open = false;
     ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - fs * 9);
     if (focus == Wizard::FOCUS_PRIMARY) ImGui::SetKeyboardFocusHere();

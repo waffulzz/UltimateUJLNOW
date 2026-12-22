@@ -1,8 +1,11 @@
 /* UltimateUJLNOW desktop frontend: SDL3 + OpenGL window. The game picture comes from the high-resolution renderer
    (hw_renderer.cpp replays the GPU commands gpu_rec.c records, at N x the board's resolution) or from the software
    renderer (native 320x240; also always for the 24-bit movies). Keyboard and gamepad input
-   mapped onto the cabinet, audio through an SDL audio stream, and an ImGui settings menu (Esc / F1 / gamepad Guide)
-   laid out like UltimateUJL's; the game keeps running behind it without input. Settings are kept in ujlnow.ini in the working directory.
+   mapped onto the cabinet (iOS: also touch controls, touch_pad.cpp), audio through an SDL audio stream, and an ImGui settings menu (Esc / F1 / gamepad Guide)
+   laid out like UltimateUJL's; the game keeps running behind it without input. Settings are kept in ujlnow.ini in the working
+   directory (the program's folder on Windows and macOS, see platform.h).
+   Threads: the window, events, GL and ImGui stay on the main thread, as macOS, iOS and Windows require; the game runs
+   on its own and hands over at every vblank (host_vblank waits while the main thread runs vblank_frame).
    ujlnow [ROMDIR]          without ROMDIR, the files chosen in the setup screen (discs.cpp), which runs the first time;
                             with it, that ROM folder and the CD image in ROMDIR/../cd (or UJL_CD).
 
@@ -14,6 +17,10 @@
 #include "runtime/gpu.h"
 #include "runtime/board.h"
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include "platform.h"
+#include "touch_pad.h"
+#include "app_icon.h"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_opengl3.h"
@@ -29,7 +36,9 @@ extern "C" {
 #include <cstring>
 #include <cfloat>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -37,6 +46,7 @@ extern "C" {
 extern "C" {
 bool rt_boot(const char *rom_dir);
 void rt_run(void);
+SDL_Thread *rt_create_thread(SDL_ThreadFunction fn, const char *name, void *data);
 void gpu_soft_install(void);
 void host_audio_push(const int16_t *lr, int n);
 void host_vblank(void);
@@ -64,14 +74,20 @@ struct Settings {
     int vol_master = 100, vol_music = 100, vol_sfx = 100;
     int renderer = 1;        /* 0 software (native), 1 hardware (high resolution) */
     int res_scale = 0;       /* 0 auto (match the window), else N x 320x240 */
+#if UJL_IOS   /* UltimateUJL measured both as far too slow on phones: tile GPUs reload the whole VRAM target */
+    int textures = 0, aa = 0;
+#else
     int textures = 1;        /* 0 original (sharp pixels), 1 smooth */
     int aa = 2;              /* MSAA 1 << aa samples */
+#endif
     bool subpixel = true, thin_fix = true, ui_sharp = true;
-    bool hide_credits = true;
+    bool hide_credits = true;   /* blank the CREDIT / FREE PLAY / INSERT COIN text */
     bool guitar_both = true;    /* two players: both guitars on both speakers instead of one per side */
     bool console_glyphs = true; /* L / R for J / C, when a console disc was added */
     int two_player = 1;         /* TWO_P_*: what plays player 2 */
-    bool discord = true;        /* Discord Rich Presence */   /* blank the CREDIT / FREE PLAY / INSERT COIN text */
+    bool discord = true;        /* Discord Rich Presence */
+    int touch = UJL_IOS ? TOUCH_AUTO : TOUCH_NEVER;   /* on-screen controller */
+    int touch_layout = 0;       /* 0 over the picture (full screen), 1 the picture between the buttons */
 };
 static Settings g_set;
 #ifndef UJL_DISCORD_CLIENT_ID
@@ -140,6 +156,8 @@ static void settings_load() {
         else if (k == "hide_credits") g_set.hide_credits = v != 0;
         else if (k == "console_glyphs") g_set.console_glyphs = v != 0;
         else if (k == "two_player") g_set.two_player = SDL_clamp(v, 0, 3);
+        else if (k == "touch_controls") g_set.touch = SDL_clamp(v, 0, 2);
+        else if (k == "touch_layout") g_set.touch_layout = v ? 1 : 0;
         else if (k == "discord_presence") g_set.discord = v != 0;
     }
     fclose(f);
@@ -155,7 +173,7 @@ static void settings_save() {
             g_set.fullscreen, g_set.filter, g_set.integer_scale, g_set.aspect, g_set.show_fps,
             g_set.vol_master, g_set.vol_music, g_set.vol_sfx, g_set.guitar_both, g_set.renderer, g_set.res_scale, g_set.textures, g_set.aa,
             g_set.subpixel, g_set.thin_fix, g_set.ui_sharp, g_set.hide_credits, g_set.stretch_ui, g_set.two_player, g_set.discord, g_discord_id);
-    fprintf(f, "console_glyphs = %d\n", g_set.console_glyphs);
+    fprintf(f, "console_glyphs = %d\ntouch_controls = %d\ntouch_layout = %d\n", g_set.console_glyphs, g_set.touch, g_set.touch_layout);
     for (auto &t : g_ini_text) fprintf(f, "%s = %s\n", t.first.c_str(), t.second.c_str());
     fclose(f);
 }
@@ -223,11 +241,13 @@ static int pad_port_of(SDL_JoystickID id) {
     for (size_t i = 0; i < g_pads.size(); i++) if (SDL_GetGamepadID(g_pads[i]) == id) return pad_port(i);
     return 0;
 }
+static uint16_t g_touch_held;   /* on-screen controller, this vblank (always player 1) */
 static int keyboard_port() { return g_set.two_player == TWO_P_KEYBOARD ? 1 : 0; }
 static void poll_ports(bool keyboard, uint16_t held[2]) {   /* buttons held per player, active high */
     held[0] = held[1] = 0;
     for (size_t i = 0; i < g_pads.size(); i++) held[pad_port(i)] |= gamepad_buttons(g_pads[i]);
     if (keyboard) held[keyboard_port()] |= keyboard_buttons();
+    held[0] |= g_touch_held;
 }
 
 /* ---- menu state */
@@ -237,6 +257,7 @@ static bool show_vram;          /* VRAM viewer (F2) */
 static int vram_view_src = 1;   /* 0 native (g_vram), 1 the renderer's upscaled VRAM */
 
 static void set_fullscreen(bool on) {
+    if (UJL_IOS) return;   /* always fullscreen */
     g_set.fullscreen = on;
     SDL_SetWindowFullscreen(win, on);
 }
@@ -270,8 +291,61 @@ static void handle_pad_event(const SDL_Event &e) {   /* controllers coming and g
     }
 }
 
-static void handle_event(const SDL_Event &e) {
+/* The SDL3 backend takes the pointer position only from motion events. A tap has none before its press, so ImGui
+   clicked wherever the previous tap had been: give it the press position first. */
+static void imgui_process_event(const SDL_Event &e) {
+    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        ImGuiIO &io = ImGui::GetIO();
+        io.AddMouseSourceEvent(e.button.which == SDL_TOUCH_MOUSEID ? ImGuiMouseSource_TouchScreen : ImGuiMouseSource_Mouse);
+        io.AddMousePosEvent(e.button.x, e.button.y);
+    }
     ImGui_ImplSDL3_ProcessEvent(&e);
+}
+
+/* iOS: an app in the background is killed for any GL call and may be terminated without warning. This is an SDL event
+   watch, so it runs the moment UIKit announces the change (from the event queue it would come a frame late). The main
+   thread then stops drawing (vblank_frame), which stops the game too. Never fires on the desktop. */
+static std::atomic<bool> g_app_background{false};
+static bool SDLCALL lifecycle_watch(void *, SDL_Event *e) {
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND && !g_app_background.exchange(true)) {
+        if (audio) SDL_PauseAudioStreamDevice(audio);
+        glFinish();   /* while it is still allowed */
+        settings_save();
+        board_eeprom_save();
+    } else if (e->type == SDL_EVENT_TERMINATING) {
+        settings_save();
+        board_eeprom_save();
+    } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        g_app_background = false;
+        if (audio) SDL_ResumeAudioStreamDevice(audio);
+    }
+    return true;
+}
+
+/* The window's own framebuffer: 0 on desktop GL. On iOS UIKit's view owns one, and presenting shows whatever
+   renderbuffer is bound, which has to be the view's (the renderer leaves its own bound). */
+static GLuint g_window_fbo, g_window_rb;
+static void bind_window_fb() {
+#if UJL_IOS
+    glBindFramebuffer(GL_FRAMEBUFFER, g_window_fbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_window_rb);
+#else
+    if (ujl_glBindFramebuffer) ujl_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#endif
+}
+
+/* The part of the window clear of a phone's camera cutout, rounded corners and home indicator (window points). */
+static SDL_Rect safe_area() {
+    SDL_Rect sa{0, 0, 0, 0};
+    int w = 0, h = 0;
+    SDL_GetWindowSize(win, &w, &h);
+    if (!SDL_GetWindowSafeArea(win, &sa) || sa.w <= 0 || sa.h <= 0) sa = SDL_Rect{0, 0, w, h};
+    return sa;
+}
+
+static void handle_event(const SDL_Event &e) {
+    imgui_process_event(e);
+    touchpad_event(e);
     switch (e.type) {
     case SDL_EVENT_QUIT: quit_requested = true; break;
     case SDL_EVENT_DROP_FILE:
@@ -356,10 +430,18 @@ static float fps_value;
 
 /* the settings window, laid out like UltimateUJL's: one window, stock ImGui style, sections under SeparatorText */
 static void draw_menu() {
+#if UJL_IOS
+    {
+        SDL_Rect sa = safe_area();
+        ImGui::SetNextWindowPos(ImVec2(sa.x + sa.w * 0.5f, sa.y + sa.h * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(ImGui::GetFontSize() * 34, (float)sa.w - 16), (float)sa.h - 12), ImGuiCond_Appearing);
+    }
+#else
     ImGui::SetNextWindowSize(ImVec2(420, 0), ImGuiCond_FirstUseEver);
+#endif
     if (menu_focus_req) { ImGui::SetNextWindowFocus(); menu_focus_req = false; }
     bool open = true;
-    ImGui::Begin("UltimateUJLNOW Settings  (F1 / Esc)", &open);
+    ImGui::Begin(UJL_IOS ? "UltimateUJLNOW Settings" : "UltimateUJLNOW Settings  (F1 / Esc)", &open, UJL_IOS ? ImGuiWindowFlags_NoCollapse : 0);
     // Controller: B/Circle or Start closes the window, unless that B is closing a combo list or ending an edit
     static bool settings_busy;
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !settings_busy && !ImGui::IsAnyItemActive() &&
@@ -367,7 +449,7 @@ static void draw_menu() {
         open = false;
 
     ImGui::SeparatorText("Display");
-    {
+    if (!UJL_IOS) {
         bool fs = g_set.fullscreen;
         if (ImGui::Checkbox("Fullscreen (F11)", &fs)) set_fullscreen(fs);
         if (ImGui::BeginItemTooltip()) {
@@ -504,7 +586,7 @@ static void draw_menu() {
     }
     if (ImGui::Button("Insert coin")) g_board_coin[0]++;
     ImGui::SameLine();
-    ImGui::TextDisabled("(5 / Back)");
+    ImGui::TextDisabled(UJL_IOS ? "(Back on a controller)" : "(5 / Back)");
     if (ImGui::BeginItemTooltip()) {
         ImGui::TextUnformatted("Free play is on by default; the operator menu's COIN OPTIONS sets the coin costs.");
         ImGui::EndTooltip();
@@ -512,8 +594,7 @@ static void draw_menu() {
     {
         bool test = g_board_test != 0;
         if (ImGui::Checkbox("Operator menu (test switch)", &test)) g_board_test = test;
-        ImGui::SameLine();
-        ImGui::TextDisabled("(F3)");
+        if (!UJL_IOS) { ImGui::SameLine(); ImGui::TextDisabled("(F3)"); }
         if (ImGui::BeginItemTooltip()) {
             ImGui::TextUnformatted("The cabinet's test switch. In the menu: Up/Down choose, Circle enters.\n"
                                    "Turn it off to go back to the game. Settings are kept in ujlnow_eeprom.bin.");
@@ -531,7 +612,7 @@ static void draw_menu() {
                                "A game played with it doesn't go on the hi-score list, and a watermark shows.");
         ImGui::EndTooltip();
     }
-    if (g_pads.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "No controller detected (keyboard only)");
+    if (g_pads.empty()) ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), UJL_IOS ? "No controller connected" : "No controller detected (keyboard only)");
     for (size_t i = 0; i < g_pads.size(); i++)
         ImGui::BulletText("%s%s", SDL_GetGamepadName(g_pads[i]),
                           g_set.two_player == TWO_P_OFF ? "" : pad_port(i) ? "  (player 2)" : "  (player 1)");
@@ -541,6 +622,12 @@ static void draw_menu() {
         } else ImGui::TextDisabled("Connect a second controller for player 2");
     } else if (g_set.two_player == TWO_P_KEYBOARD) ImGui::BulletText("Keyboard  (player 2)");
     else if (g_set.two_player == TWO_P_AUTO) ImGui::BulletText("Autoplay  (player 2)");
+    ImGui::Combo("Touch controls", &g_set.touch, "Auto (while no controller is connected)\0Always\0Never\0");
+    if (ImGui::BeginItemTooltip()) {
+        ImGui::TextUnformatted("On-screen buttons for touch screens. They play player 1.");
+        ImGui::EndTooltip();
+    }
+    if (g_set.touch != TOUCH_NEVER) ImGui::Combo("Touch layout", &g_set.touch_layout, "Over the picture (full screen)\0Beside the picture\0");
     ImGui::TextDisabled("(?)");
     ImGui::SameLine();
     ImGui::TextUnformatted("J and C on the guitar play the part of L and R");
@@ -600,6 +687,7 @@ static void draw_menu() {
         if (ImGui::Button("Manage files...") && !wizard_active()) wizard_open(false, g_discs);
     }
 
+#if !UJL_IOS   /* no Discord client to talk to there */
     ImGui::SeparatorText("Discord");
     if (ImGui::Checkbox("Show what I'm playing on Discord", &g_set.discord)) discord_apply();
     if (ImGui::BeginItemTooltip()) {
@@ -617,20 +705,24 @@ static void draw_menu() {
     }
     ImGui::EndDisabled();
     ImGui::TextDisabled("%s", discord_rpc_status().c_str());
+#endif
 
     ImGui::SeparatorText("Debug");
     ImGui::Text("Display %dx%d @ %d,%d  %s", g_gpu_display.hres, g_gpu_display.vres,
                 g_gpu_display.disp_x, g_gpu_display.disp_y, g_gpu_display.depth24 ? "24bpp" : "15bpp");
     ImGui::Checkbox("VRAM viewer", &show_vram);
-    ImGui::SameLine();
-    ImGui::TextDisabled("(F2)");
-    if (ImGui::Button("Quit")) quit_requested = true;
+    if (!UJL_IOS) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(F2)");
+        if (ImGui::Button("Quit")) quit_requested = true;
+    }
     ImGui::Separator();
-    ImGui::TextDisabled("F3: Operator menu (coin, game and subtitle options)");
+    if (!UJL_IOS) ImGui::TextDisabled("F3: Operator menu (coin, game and subtitle options)");
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("UltimateUJLNOW is a fan project. It is not associated with or endorsed by Sony, NanaOn-Sha, "
                         "Rodney Greenblat or Namco.");
     ImGui::PopTextWrapPos();
+    touchpad_drag_scroll();
     settings_busy = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) || ImGui::IsAnyItemActive();
     ImGui::End();
     if (!open) toggle_menu();
@@ -713,6 +805,19 @@ static void render(bool with_game) {
     if (hwv) hw_view(hw_disp, &view);   /* true: the wide twin, at view.aspect */
     SDL_FRect r = game_rect(ww, wh, hwv && view.aspect > 0.0f ? view.aspect : 4.0f / 3.0f);
     ImVec2 p0(r.x * px2pt, r.y * px2pt), p1((r.x + r.w) * px2pt, (r.y + r.h) * px2pt);
+    if (touchpad_visible() && g_set.touch_layout == 1) {   /* between the touch buttons */
+        float w, h;
+        touchpad_fit(r.w / r.h, &p0.x, &p0.y, &w, &h);
+        p1 = ImVec2(p0.x + w, p0.y + h);
+    }
+    ImVec2 ui0 = p0, ui1 = p1;   /* where overlays go: the picture, inside the safe area, clear of the touch buttons */
+    {
+        SDL_Rect sa = safe_area();
+        TouchRect fr = touchpad_free_rect();
+        ui0 = ImVec2(std::max({p0.x, (float)sa.x, fr.x0}), std::max({p0.y, (float)sa.y, fr.y0}));
+        ui1 = ImVec2(std::min({p1.x, (float)(sa.x + sa.w), fr.x1}), std::min({p1.y, (float)(sa.y + sa.h), fr.y1}));
+        if (ui1.x <= ui0.x || ui1.y <= ui0.y) { ui0 = p0; ui1 = p1; }
+    }
     if (with_game) {
         ImDrawList *bg = ImGui::GetBackgroundDrawList();
         if (hwv)
@@ -727,7 +832,7 @@ static void render(bool with_game) {
         g_discs = wizard_result();
     }
     if (g_set.show_fps) {
-        ImGui::SetNextWindowPos(ImVec2(8, 8));
+        ImGui::SetNextWindowPos(UJL_IOS ? ImVec2(ui0.x + 8, ui0.y + 8) : ImVec2(8, 8));
         ImGui::SetNextWindowBgAlpha(0.5f);
         ImGui::Begin("fps", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
@@ -740,14 +845,15 @@ static void render(bool with_game) {
         const char *wm = names[mark];
         float fs = std::max(16.0f, (p1.y - p0.y) / 22.0f);
         ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, wm);
-        ImVec2 at(p1.x - sz.x - fs * 0.6f, p1.y - sz.y - fs * 0.5f);
+        ImVec2 at(ui1.x - sz.x - fs * 0.6f, ui1.y - sz.y - fs * 0.5f);
         ImDrawList *dl = ImGui::GetForegroundDrawList();
         dl->AddRectFilled(ImVec2(at.x - fs * 0.3f, at.y - fs * 0.15f), ImVec2(at.x + sz.x + fs * 0.3f, at.y + sz.y + fs * 0.15f),
                           IM_COL32(0, 0, 0, 110), fs * 0.25f);
         dl->AddText(ImGui::GetFont(), fs, at, IM_COL32(255, 255, 255, 190), wm);
     }
+    touchpad_draw(ImGui::GetForegroundDrawList());
     ImGui::Render();
-    ujl_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    bind_window_fb();
     glViewport(0, 0, ww, wh);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 1);
@@ -789,13 +895,36 @@ void host_audio_push(const int16_t *lr, int n) {
     }
 }
 
-/* internal scale: the setting, or Auto = enough for the window's height (up to 6x) */
+/* The window's size once it has held for half a second: a fullscreen transition or a live resize would otherwise
+   reallocate the render targets over and over. */
+static int settled_w, settled_h;
+static void settle_window_size() {
+    static int pend_w, pend_h;
+    static uint64_t pend_t;
+    int fw, fh;
+    SDL_GetWindowSizeInPixels(win, &fw, &fh);
+    uint64_t now = SDL_GetTicks();
+    if (fw != pend_w || fh != pend_h) { pend_w = fw; pend_h = fh; pend_t = now; }
+    if ((pend_w != settled_w || pend_h != settled_h) && now - pend_t >= 500) { settled_w = pend_w; settled_h = pend_h; }
+}
+
+/* internal scale: the setting, or Auto = enough for the window's height, up to what UltimateUJL measured as smooth on
+   Apple's GPUs (their GL loads and stores the whole VRAM target on every switch) and 6x elsewhere */
+#if UJL_IOS && TARGET_OS_SIMULATOR
+static const int auto_cap = 1;   /* a CPU rasterizer */
+#elif UJL_IOS
+static const int auto_cap = 2;
+#elif defined(__APPLE__)
+static const int auto_cap = 3;
+#else
+static const int auto_cap = 6;
+#endif
 static int want_scale() {
     if (g_set.res_scale) return std::min(g_set.res_scale, max_scale);
-    int ww, wh;
-    SDL_GetWindowSizeInPixels(win, &ww, &wh);
+    int ww = settled_w, wh = settled_h;
+    if (!wh) SDL_GetWindowSizeInPixels(win, &ww, &wh);
     int h = std::min(wh, ww * 3 / 4);
-    return std::max(1, std::min({max_scale, 6, (h + 239) / 240}));
+    return std::max(1, std::min({max_scale, auto_cap, (h + 239) / 240}));
 }
 
 /* Testing without a person at the keyboard:
@@ -874,16 +1003,43 @@ static void test_shots() {
         }
 }
 
-/* called by the runtime at every emulated vblank; while the menu is open the game waits here */
+/* The handover: the runtime calls host_vblank at every emulated vblank, on whichever guest thread is running (each has
+   its own host thread, one runs at a time). It waits there while the main thread does the frame, so vblank_frame may
+   touch any game state. */
+static SDL_Semaphore *vb_ready, *vb_done;
+static std::atomic<bool> game_returned{false};
 void host_vblank(void) {
-    /* The guest's threads each run on their own host thread (one at a time), so this is called from whichever is
-       running: the GL context is bound for the duration of the call and released after, as a context can be
-       current on only one thread. */
-    SDL_GL_MakeCurrent(win, gl_ctx);
-    struct Release { ~Release() { SDL_GL_MakeCurrent(win, NULL); } } release;
+    SDL_SignalSemaphore(vb_ready);
+    SDL_WaitSemaphore(vb_done);
+}
+static int SDLCALL game_thread(void *) {
+    rt_run();
+    game_returned = true;
+    SDL_SignalSemaphore(vb_ready);
+    return 0;
+}
+
+static void vblank_frame() {
     SDL_Event e;
-    while (SDL_PollEvent(&e)) handle_event(e);
-    if (quit_requested) shutdown_and_exit();
+    do {
+        while (SDL_PollEvent(&e)) handle_event(e);
+        if (quit_requested) shutdown_and_exit();
+        if (g_app_background) SDL_Delay(50);
+    } while (g_app_background);
+    if (touchpad_take_menu()) toggle_menu();
+    settle_window_size();
+    {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(win, &ww, &wh);
+        SDL_Rect sa = safe_area();
+        bool playing = !menu_open && !wizard_active();
+        bool pad_on = playing && (g_set.touch == TOUCH_ALWAYS || (g_set.touch == TOUCH_AUTO && g_pads.empty()));
+        bool lr = g_console_glyphs && glyphs_ready();
+        touchpad_shoulder_labels(lr ? "L" : "J", lr ? "R" : "C");
+        touchpad_update((float)ww, (float)wh, TouchRect{(float)sa.x, (float)sa.y, (float)(sa.x + sa.w), (float)(sa.y + sa.h)},
+                        pad_on, playing && (UJL_IOS || g_set.touch != TOUCH_NEVER));
+        g_touch_held = touchpad_held();
+    }
     test_script();
     discord_rpc_frame(false);   /* rate-limited inside (every 500 ms) */
     gpu_rec_vblank();
@@ -899,17 +1055,13 @@ void host_vblank(void) {
         if (turbo) g_load_turbo_until = g_now + PSX_CLOCK;
     }
     {   /* widescreen: the GTE squeezes projected X by (4/3)/aspect so the game draws a wider view, and the renderer
-           draws the displayed frame buffer into a wide twin (3D un-squeezed, 2D pillarboxed). Auto follows the window
-           once its size has settled for half a second. */
-        static int pend_w, pend_h, settled_w, settled_h;
-        static uint64_t pend_t;
-        int fw, fh;
-        SDL_GetWindowSizeInPixels(win, &fw, &fh);
-        uint64_t now = SDL_GetTicks();
-        if (fw != pend_w || fh != pend_h) { pend_w = fw; pend_h = fh; pend_t = now; }
-        if ((pend_w != settled_w || pend_h != settled_h) && now - pend_t >= 500) { settled_w = pend_w; settled_h = pend_h; }
+           draws the displayed frame buffer into a wide twin (3D un-squeezed, 2D pillarboxed). Auto follows the window. */
         float asp = k_aspects[g_set.aspect];
-        if (asp == 0.0f) asp = settled_h > 0 ? (float)settled_w / settled_h : 4.0f / 3.0f;
+        if (asp == 0.0f) {
+            TouchRect fr = touchpad_free_rect();
+            if (touchpad_visible() && g_set.touch_layout == 1 && fr.y1 > fr.y0) asp = (fr.x1 - fr.x0) / (fr.y1 - fr.y0);
+            else asp = settled_h > 0 ? (float)settled_w / settled_h : 4.0f / 3.0f;
+        }
         if (asp < 4.0f / 3.0f + 0.01f || g_set.renderer != 1 || !hw_ok) asp = 0.0f;
         /* The title is a 4:3 screen, but its logo is 3D that flies in from outside the 4:3 frame, which made the picture
            go wide for a second. (Stretch UI fills the screen with 2D anyway.) */
@@ -987,13 +1139,14 @@ static bool run_setup(const DiscSetup &start) {
         if (shots) wizard_set_page(frame / 20);
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
-            ImGui_ImplSDL3_ProcessEvent(&e);
+            imgui_process_event(e);
             if (e.type == SDL_EVENT_QUIT) r = WIZ_QUIT;
             if (e.type == SDL_EVENT_DROP_FILE) wizard_drop_file(e.drop.data);
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat) set_fullscreen(!g_set.fullscreen);
             if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) handle_pad_event(e);
         }
         if (r != WIZ_RUNNING) break;
+        if (g_app_background) { SDL_Delay(50); continue; }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
@@ -1001,6 +1154,7 @@ static bool run_setup(const DiscSetup &start) {
         ImGui::Render();
         int ww, wh;
         SDL_GetWindowSizeInPixels(win, &ww, &wh);
+        bind_window_fb();
         glViewport(0, 0, ww, wh);
         glClearColor(0.06f, 0.06f, 0.08f, 1);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -1020,6 +1174,20 @@ static bool run_setup(const DiscSetup &start) {
 }
 
 int main(int argc, char **argv) {
+    {   /* where the player's files are (platform.h); a ROM folder on the command line may be relative, so stay then */
+        std::string dir = argc > 1 && !UJL_IOS ? "" : platform_data_dir();
+        std::error_code ec;
+        if (!dir.empty()) {
+            std::filesystem::current_path(std::filesystem::path(dir), ec);
+            if (ec) fprintf(stderr, "%s: %s\n", dir.c_str(), ec.message().c_str());
+            /* started without a terminal: the log goes beside the settings */
+            if (!getenv("UJL_LOG_STDERR") && freopen("ujlnow.log", "w", stderr)) setvbuf(stderr, nullptr, _IONBF, 0);
+        }
+    }
+#if UJL_IOS
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");   /* dimmed; the first swipe from the bottom doesn't leave the game */
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -1028,7 +1196,12 @@ int main(int argc, char **argv) {
     settings_load();
     settings_apply_audio();
     float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
-    if (scale <= 0) scale = 1;
+    if (scale <= 0 || UJL_IOS) scale = 1;   /* iOS: window points, sized below */
+#if UJL_IOS   /* OpenGL ES 3.0; hw_renderer.cpp turns its shaders into GLSL ES */
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
     /* OpenGL 4.1 core where available (sprite-edge anti-aliasing uses gl_SampleMask), else 3.3 */
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
@@ -1036,13 +1209,19 @@ int main(int argc, char **argv) {
 #ifdef __APPLE__
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
 #endif
+#endif
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     int win_w = (int)(960 * scale), win_h = (int)(720 * scale);
     if (const char *e = getenv("UJL_WINDOW")) sscanf(e, "%dx%d", &win_w, &win_h);   /* testing: window size in pixels */
-    win = SDL_CreateWindow("UltimateUJLNOW", win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_OPENGL);
+    win = SDL_CreateWindow("UltimateUJLNOW", win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_OPENGL |
+                           (UJL_IOS ? SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS : 0));
     if (!win) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
+    if (SDL_Surface *ic = SDL_CreateSurfaceFrom(k_app_icon_w, k_app_icon_h, SDL_PIXELFORMAT_ABGR8888, (void *)k_app_icon_rgba, k_app_icon_w * 4)) {
+        SDL_SetWindowIcon(win, ic);
+        SDL_DestroySurface(ic);
+    }
     gl_ctx = SDL_GL_CreateContext(win);
-    if (!gl_ctx) {
+    if (!gl_ctx && !UJL_IOS) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
         gl_ctx = SDL_GL_CreateContext(win);
@@ -1050,7 +1229,12 @@ int main(int argc, char **argv) {
     if (!gl_ctx) { fprintf(stderr, "OpenGL: %s\n", SDL_GetError()); return 1; }
     SDL_GL_MakeCurrent(win, gl_ctx);
     SDL_GL_SetSwapInterval(0);   /* the runtime paces itself to the emulated vblank */
-    if (g_set.fullscreen) SDL_SetWindowFullscreen(win, true);
+#if UJL_IOS
+    g_window_fbo = (GLuint)SDL_GetNumberProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_UIKIT_OPENGL_FRAMEBUFFER_NUMBER, 0);
+    g_window_rb = (GLuint)SDL_GetNumberProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_UIKIT_OPENGL_RENDERBUFFER_NUMBER, 0);
+#endif
+    SDL_AddEventWatch(lifecycle_watch, NULL);
+    if (g_set.fullscreen && !UJL_IOS) SDL_SetWindowFullscreen(win, true);
     hw_ok = ujl_gl_load();
     if (hw_ok) {
         GLint mts = 0;
@@ -1072,7 +1256,19 @@ int main(int argc, char **argv) {
     ImGui::StyleColorsDark();   /* stock style and font, as in UltimateUJL */
     if (scale > 1) { ImGui::GetStyle().ScaleAllSizes(scale); ImGui::GetStyle().FontScaleDpi = scale; }
     ImGui_ImplSDL3_InitForOpenGL(win, gl_ctx);
+#if UJL_IOS
+    {   /* finger-sized widgets; a drag inside a window scrolls it, only title bars move windows */
+        ImGuiStyle &st = ImGui::GetStyle();
+        st.ScaleAllSizes(1.5f);
+        st.FontScaleMain = 1.35f;
+        st.ScrollbarSize = 26;
+        st.GrabMinSize = 22;
+        io.ConfigWindowsMoveFromTitleBarOnly = true;
+    }
+    ImGui_ImplOpenGL3_Init("#version 300 es");
+#else
     ImGui_ImplOpenGL3_Init("#version 330 core");
+#endif
 
     SDL_AudioSpec spec = {SDL_AUDIO_S16, 2, 44100};
     audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
@@ -1109,7 +1305,15 @@ int main(int argc, char **argv) {
     board_eeprom_load("ujlnow_eeprom.bin");   /* operator settings, next to ujlnow.ini */
     gpu_rec_install();   /* software rasterizer + recorder; recording only with the hardware renderer */
     gpu_rec_set_enabled(g_set.renderer == 1);
-    SDL_GL_MakeCurrent(win, NULL);   /* host_vblank binds it on the guest thread that calls */
-    rt_run();
+    vb_ready = SDL_CreateSemaphore(0);
+    vb_done = SDL_CreateSemaphore(0);
+    if (!rt_create_thread(game_thread, "game", NULL)) { fprintf(stderr, "game thread: %s\n", SDL_GetError()); return 1; }
+    for (;;) {
+        if (!SDL_WaitSemaphoreTimeout(vb_ready, 50)) { SDL_PumpEvents(); continue; }   /* a long load: stay responsive */
+        if (game_returned) break;
+        vblank_frame();
+        SDL_SignalSemaphore(vb_done);
+    }
     shutdown_and_exit();
+    return 0;
 }
