@@ -10,6 +10,7 @@
  * Presses go into the board's switch words through g_pad_buttons (board_vblank). */
 #include "psx.h"
 #include "recomp.h"
+#include "board.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -429,6 +430,42 @@ int song_players(void) {
     return m;
 }
 
+extern uint32_t g_gpu_frame;
+/* The watermark (enum in board.h) belongs to the performance, not to the setting: a song that autoplay played for a while
+   keeps a mark after autoplay is switched off, until the next song starts, and the replay of the last song after a full
+   game (both input sources 4) shows the mark the song ended with. The sources and the chart cursor keep their values
+   after the game, so the title screen ends it. */
+static int mark;           /* shown now */
+static void update_mark(int song) {
+    static int song_mark, new_song, game;   /* the last song's mark; its clock jumped back; since a song, before the title */
+    static int32_t t_prev;
+    int32_t t = (int32_t)mem_r32(SONG_TIME);
+    int replay = !song && guest_ptr_ok(mem_r32(CHART_CUR)) && mem_r8(SOURCE(0)) == 4;
+    int back = t < t_prev - 10 * SLOT_UNITS, runs = t > t_prev;
+    t_prev = t;
+    if (board_title_shown()) { game = new_song = 0; song_mark = MARK_NONE; }
+    else if (song) {
+        int level = 0, p2_only = 1;
+        for (int p = 0; p < 2; p++) {
+            uint8_t src = mem_r8(SOURCE(p));
+            int l = src <= 1 ? level_for(src) : 0;
+            if (l && src == 0) p2_only = 0;
+            if (l > level) level = l;
+        }
+        if (back) new_song = 1;
+        if (runs) {
+            game = 1;
+            if (new_song) { new_song = 0; song_mark = MARK_NONE; }
+        }
+        if (!game) song_mark = MARK_NONE;
+        else if (level) song_mark = p2_only ? MARK_P2 : level;
+        else if (song_mark) song_mark = MARK_WAS;
+    } else new_song = 0;
+    int now = game && (song || replay) ? song_mark : MARK_NONE;
+    if (log_on && now != mark) rt_log("autoplay: t=%u mark %d -> %d%s", (unsigned)(g_gpu_frame / 60), mark, now, replay ? " (replay)" : "");
+    mark = now;
+}
+
 static uint32_t autoplay_until;
 /* Called from board_vblank once per vblank: the buttons to hold on each port (active high, PS1 order). */
 void autoplay_vblank(uint16_t out[2]) {
@@ -449,10 +486,17 @@ void autoplay_vblank(uint16_t out[2]) {
         extern uint32_t g_gpu_frame;
         if (autoplay_until && g_gpu_frame >= autoplay_until) { g_autoplay = 0; autoplay_until = 0; }
     }
+    if (log_on) {   /* who plays: input sources (0 / 1 = controls), whether a chart runs, the stage number */
+        static uint32_t last = ~0u;
+        uint32_t st = mem_r8(SOURCE(0)) | (uint32_t)mem_r8(SOURCE(1)) << 8 | (uint32_t)(mem_r16(0x800a4ec0u) & 0xFF) << 16 | (uint32_t)guest_ptr_ok(mem_r32(CHART_CUR)) << 24;
+        if (st != last) rt_log("autoplay: t=%u sources %u %u, chart %u, stage word %u, used %d", (unsigned)(g_gpu_frame / 60), st & 255, st >> 8 & 255, st >> 24, st >> 16 & 255, g_autoplay_used);
+        last = st;
+    }
     int song = in_song();
     static int was_in_song;
     if (song && !was_in_song && ranked) { g_autoplay_used = 0; ranked = 0; }
     was_in_song = song;
+    update_mark(song);
     if (!(g_autoplay || g_autoplay_p2) || !song) {
         for (int p = 0; p < 2; p++) { players[p].ws = players[p].we = -1; players[p].nplan_ = 0; players[p].hold_frames = 0; players[p].corr = 0; players[p].pend_frames = 0; }
         return;
@@ -471,14 +515,7 @@ void autoplay_vblank(uint16_t out[2]) {
     }
 }
 
-/* For the frontend: autoplay is playing the current song (shows the watermark). */
-int autoplay_active(void) {
-    for (int p = 0; p < 2; p++) {
-        uint8_t src = mem_r8(SOURCE(p));
-        if (src <= 1 && level_for(src) && guest_ptr_ok(mem_r32(CHART_CUR))) return 1;
-    }
-    return 0;
-}
+int autoplay_mark(void) { return mark; }
 
 /* Ranking: rank_insert(table, score, level, ?) at 0x800344f8 (called by ov00 after game over or the last stage;
    tables at 0x802c5680 + 60 * table, five {char name[4], u32 score, u32 level} each, highest first) inserts the score

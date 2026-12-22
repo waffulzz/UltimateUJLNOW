@@ -45,7 +45,8 @@ int song_players(void);   /* bit p: player p plays the song now */
 extern int g_autoplay, g_autoplay_used;   /* 0 off, 1 Autoplay, 2 Auto-COOL, 3 Auto-FEVER */
 extern int g_autoplay_p2;   /* autoplay.c: player 2 played by autoplay (Player 2 = Autoplay) */
 void autoplay_vblank(uint16_t out[2]);
-int autoplay_active(void);
+enum { MARK_NONE, MARK_AUTOPLAY, MARK_COOL, MARK_FEVER, MARK_P2, MARK_WAS };   /* WAS: played by autoplay, now switched off */
+int autoplay_mark(void);   /* the watermark to show, also on the replay of an autoplayed song */
 extern float g_vol_master, g_vol_music, g_vol_sfx; /* audio.c: user volumes, 0..1 */
 #ifdef __cplusplus
 }

@@ -408,7 +408,7 @@ void discord_rpc_describe(bool paused, std::string &details, std::string &state)
         if (paused) state = "Paused";
         else {
             state = std::string("Rating: ") + rating_name((int16_t)mem_r16(0x80098530u));
-            if (autoplay_active()) state += " (Autoplay)";
+            if (autoplay_mark()) state += " (Autoplay)";
         }
         return;
     }

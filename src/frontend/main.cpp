@@ -473,8 +473,9 @@ static void draw_menu() {
                                "Auto-COOL adds its own rhythm to every line to reach COOL, then freestyles\n"
                                "through COOL mode. Auto-FEVER plays like Auto-COOL, then enters the stage's\n"
                                "fever codes in COOL mode.\n"
-                               "A watermark shows while it plays. A game played with it on, even for part of\n"
-                               "it, doesn't enter the hi-score table. Off every time the game starts.");
+                               "A watermark shows while it plays, and AUTOPLAY'D for the rest of the song if you\n"
+                               "turn it off. The replay after a full game shows it too. A game played with it on,\n"
+                               "even for part of it, doesn't enter the hi-score table. Off every time the game starts.");
         ImGui::EndTooltip();
     }
 
@@ -734,8 +735,9 @@ static void render(bool with_game) {
         if (use_hw_view()) ImGui::Text("%dx (%dx%d)", hw_scale(), 320 * hw_scale(), 240 * hw_scale());
         ImGui::End();
     }
-    if (autoplay_active()) {   // watermark over the game picture's bottom-right corner while Autoplay plays
-        const char *wm = g_autoplay == 3 ? "AUTO-FEVER" : g_autoplay == 2 ? "AUTO-COOL" : g_autoplay ? "AUTOPLAY" : "AUTOPLAY (P2)";
+    if (int mark = autoplay_mark()) {   // watermark over the game picture's bottom-right corner: an autoplayed song or its replay
+        static const char *const names[] = {"", "AUTOPLAY", "AUTO-COOL", "AUTO-FEVER", "AUTOPLAY (P2)", "AUTOPLAY'D"};
+        const char *wm = names[mark];
         float fs = std::max(16.0f, (p1.y - p0.y) / 22.0f);
         ImVec2 sz = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, wm);
         ImVec2 at(p1.x - sz.x - fs * 0.6f, p1.y - sz.y - fs * 0.5f);

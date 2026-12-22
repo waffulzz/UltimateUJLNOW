@@ -341,6 +341,15 @@ totals per second, `UJL_WIDE_KEEP43=px` = the 1500 limit.
 
 ### Autoplay (src/runtime/autoplay.c)
 
+Watermark (update_mark, autoplay_mark; names in main.cpp): it follows the performance, not the setting. A song autoplay
+played keeps a mark ("AUTOPLAY'D") after the setting is turned off, until the next song starts (SONG_TIME jumps back, then
+runs while a player reads the controls). After a won full game the game replays the last song: both input sources
+(0x80098468 + 84p, +36) are 4, and the mark the song ended with stays. The sources and the chart cursor keep their values
+after the replay or a game over, so the title screen (hook_title_frame) clears it. `UJL_AUTOPLAY_LOG=1` logs both. Checked:
+whole set (kept through the replay, gone at the title), off mid Stage 7 (AUTOPLAY'D, also on the replay), off in Stage 1
+then game over, off between songs (Stage 2 unmarked).
+
+
 Settings > Game > Autoplay (not saved), `UJL_AUTOPLAY=1/2/3` (Autoplay / Auto-COOL / Auto-FEVER),
 `UJL_AUTOPLAY_LOG=1` (windows, meter, fever bits; =2 every press and its timing). Ported from UltimateUJL, whose
 notes describe the scorer and the planners: the board program runs the same rhythm engine, so only the addresses
