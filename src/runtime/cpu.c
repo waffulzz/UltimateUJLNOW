@@ -8,6 +8,8 @@
 CPU *g_cpu;
 _Thread_local uint32_t g_shadow[SHADOW_MAX];
 _Thread_local int g_shadow_n;
+uint32_t g_count_fn;
+unsigned g_count_hits[5];
 extern int g_in_exception;
 
 void rt_dump_stack(const char *why) {

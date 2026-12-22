@@ -29,6 +29,10 @@ set(RUNTIME_SOURCES
   src/runtime/boot.c
   src/runtime/board.c
     src/runtime/cdxa.c
+    src/runtime/disc.c
+    src/runtime/audio.c src/runtime/h8.c src/runtime/c352.c
+    src/runtime/autoplay.c src/runtime/glyphs.c
+    src/runtime/asset_zip.c src/runtime/arcade_media.c
   src/runtime/mem.c
   src/runtime/cpu.c
   src/runtime/pause.c
@@ -44,6 +48,7 @@ set(RUNTIME_SOURCES
 )
 add_library(runtime STATIC ${RUNTIME_SOURCES})
 target_include_directories(runtime PUBLIC src/runtime "${RECOMP_DIR}")
+target_include_directories(runtime PRIVATE third_party/miniz)   # inflate for the setup screen's ZIP import (Unlicense)
 target_compile_options(runtime PRIVATE -O2 -fno-strict-aliasing -Wall -Wno-unused-function)
 target_link_libraries(runtime PUBLIC SDL3::SDL3 m)
 
@@ -51,3 +56,25 @@ target_link_libraries(runtime PUBLIC SDL3::SDL3 m)
 add_executable(ujlnow_probe src/probe_main.c)
 target_include_directories(ujlnow_probe PRIVATE src)
 target_link_libraries(ujlnow_probe PRIVATE runtime recomp runtime)
+
+# Dear ImGui (third_party/imgui, MIT): the frontend's menu, drawn with OpenGL 3
+set(IMGUI_DIR third_party/imgui)
+add_library(imgui STATIC
+  ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp)
+target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_link_libraries(imgui PUBLIC SDL3::SDL3)
+
+# Desktop frontend: OpenGL 3.3+ window, high-resolution renderer (hw_renderer.cpp replays gpu_rec's command stream)
+find_package(OpenGL REQUIRED)
+add_executable(ujlnow src/frontend/main.cpp src/frontend/hw_renderer.cpp src/frontend/gl_funcs.cpp
+  src/frontend/discord_rpc.cpp src/frontend/discs.cpp)
+target_include_directories(ujlnow PRIVATE src src/runtime)
+target_compile_options(ujlnow PRIVATE -O2)
+find_package(Threads REQUIRED)
+target_link_libraries(ujlnow PRIVATE runtime recomp runtime imgui OpenGL::GL Threads::Threads)
+
+# Discord Rich Presence: the Discord application whose name shows after "Playing" (a public ID, not a secret).
+# Defaults to UltimateUJL's application until this project has its own; the ID can be changed in Settings.
+set(UJL_DISCORD_CLIENT_ID "1571578704587526204" CACHE STRING "Discord application ID for Rich Presence (empty = none)")
+target_compile_definitions(ujlnow PRIVATE UJL_DISCORD_CLIENT_ID="${UJL_DISCORD_CLIENT_ID}")

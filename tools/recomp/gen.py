@@ -381,6 +381,8 @@ def main():
             raw = open(os.path.join(ovdir, name), "rb").read()
             img = Exe(raw=raw, base=ovbase)
             oan = Analyzer(img)
+            if "--seeds" in sys.argv:
+                oan.load_seeds(sys.argv[sys.argv.index("--seeds") + 1], overlay=name)
             ofuncs = oan.run(sweep=True)
             overlays.append((k, name, img, ofuncs))
             # main-exe functions that only overlays reference
@@ -475,14 +477,17 @@ def main():
                 oh.write(f"#define {pre}{s:08x} {onames[s]}\n")
             files += write_bodies(og, ofuncs, outdir, f"ov_{k:02d}", per,
                                   HEADER + "#include \"recomp_overlays.h\"\n")
-            # signature: 32 code bytes at the first function start no other overlay shares
+            # signature: 32 bytes at an offset where every other overlay holds different bytes (variants of one
+            # stage share most of their code, so a window that is merely unused by other signatures is not enough);
+            # function starts first, then any word-aligned window.
             sig = None
-            for s in sorted(ofuncs):
-                off = s - img.base
+            others = [o_img.data for _, o_name, o_img, _ in overlays if o_name != name]
+            def unique_at(off):
                 b = img.data[off:off + 32]
-                if len(b) == 32 and b not in sigs:
-                    sig = (off, b)
-                    sigs[b] = name
+                return len(b) == 32 and all(o[off:off + 32] != b for o in others)
+            for off in [s - img.base for s in sorted(ofuncs)] + list(range(0, len(img.data) - 32, 4)):
+                if unique_at(off):
+                    sig = (off, img.data[off:off + 32])
                     break
             assert sig, f"no unique signature for {name}"
             reg.append(f"static const RecompFunc ov{k:02d}_table[] = {{\n")

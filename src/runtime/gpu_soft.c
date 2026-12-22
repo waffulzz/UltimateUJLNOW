@@ -5,7 +5,7 @@
 #include "gpu.h"
 #include <stdlib.h>
 
-static inline uint16_t vram_get(int x, int y) { return g_vram[(y & 511) * 1024 + (x & 1023)]; }
+static inline uint16_t vram_get(int x, int y) { return g_vram[(y & 1023) * 1024 + (x & 1023)]; }
 
 typedef struct {
     int tex, raw, semi, mode;    /* semi mode 0..3 */
@@ -25,9 +25,9 @@ static void rstate(RState *s, const GpuPrim *p) {
     s->depth = (p->texpage >> 7) & 3;
     if (s->depth == 3) s->depth = 2;
     s->tpx = (p->texpage & 15) * 64;
-    s->tpy = ((p->texpage >> 4) & 1) * 256;
+    s->tpy = ((p->texpage >> 4) & 1) * 256 + ((p->texpage >> 11) & 1) * 512;
     s->clutx = (p->clut & 0x3F) * 16;
-    s->cluty = (p->clut >> 6) & 0x1FF;
+    s->cluty = (p->clut >> 6) & 0x3FF;
     s->twmx = (p->texwindow & 0x1F) * 8;
     s->twmy = ((p->texwindow >> 5) & 0x1F) * 8;
     s->twox = ((p->texwindow >> 10) & 0x1F) * 8;
@@ -61,7 +61,7 @@ static inline int clamp5(int v) { return v < 0 ? 0 : v > 31 ? 31 : v; }
 /* write pixel: color c (15-bit with bit15 = semi flag from texel), semi applies if enabled */
 static inline void plot(const RState *s, int x, int y, uint16_t c, int use_semi) {
     if (x < s->cx0 || x > s->cx1 || y < s->cy0 || y > s->cy1) return;
-    uint16_t *d = &g_vram[(y & 511) * 1024 + (x & 1023)];
+    uint16_t *d = &g_vram[(y & 1023) * 1024 + (x & 1023)];
     if (s->mask_check && (*d & 0x8000)) return;
     uint16_t out = c;
     if (use_semi) {

@@ -1,6 +1,9 @@
-/* GP0/GP1 command processing. VRAM is kept here (16bpp, 1024x512) as the texture source of truth. */
+/* GP0/GP1 command processing. VRAM is kept here (16bpp, 1024x1024: System 12's GPU has 2 MB;
+   texpage bit 11 selects the lower 512 lines, CLUT and transfer Y are 10 bits) as the texture source of truth. */
 #include "psx.h"
+#include "board.h"
 #include "gpu.h"
+#include <math.h>
 #include <stdlib.h>
 
 uint16_t *g_vram;
@@ -14,7 +17,7 @@ extern uint32_t g_gpu_word_addr;
 static int ncmd, need;
 static int polyline;                 /* in a poly-line stream */
 static uint32_t texpage, texwindow;
-static int16_t dax0, day0, dax1 = 1023, day1 = 511;
+static int16_t dax0, day0, dax1 = 1023, day1 = 1023;
 static int16_t offx, offy;
 static uint8_t mask_set, mask_check;
 static int odd;
@@ -99,6 +102,7 @@ int g_dbg_subpix_by_address = 1; /* debug A/B toggle */
 static int poly_tag = -1; /* set by do_polygon for both halves of a quad */
 static int poly_ofx = 0x7FFF;
 int gte_sxy_ofx(uint32_t v);
+void gte_display_flip(void);
 int gte_sxy_off(uint32_t v, int16_t *dx, int16_t *dy);
 int gte_addr_off(uint32_t phys, uint32_t val, int16_t *dx, int16_t *dy);
 static int gte_ofx_of(const GpuVertex *v, int n) { /* OFX of the first exactly matched vertex, VRAM coords */
@@ -137,13 +141,64 @@ static void emit(const GpuPrim *p) {
                 p->v[2].x, p->v[2].y, p->v[2].u, p->v[2].v, p->v[0].r, p->v[0].g, p->v[0].b, p->gte3d,
                 p->v[0].fx, p->v[0].fy, p->v[1].fx, p->v[1].fy, p->v[2].fx, p->v[2].fy);
     if (g_gpu_dump_prims && p->textured && (g_gpu_dump_prims == 2 || p->v[0].y < 70)) {
-        int tx = (p->texpage & 15) * 64, ty = ((p->texpage >> 4) & 1) * 256, dep = (p->texpage >> 7) & 3;
-        rt_log("prim type%d scr(%d,%d)-(%d,%d) w%d h%d tpage(%d,%d) %dbpp clut(%d,%d) uv(%d,%d)-(%d,%d)",
+        int tx = (p->texpage & 15) * 64, ty = ((p->texpage >> 4) & 1) * 256 + ((p->texpage >> 11) & 1) * 512, dep = (p->texpage >> 7) & 3;
+        rt_log("prim type%d scr(%d,%d)-(%d,%d) w%d h%d tpage(%d,%d) %dbpp clut(%d,%d) uv(%d,%d)-(%d,%d) clip(%d,%d)-(%d,%d)",
                p->type, p->v[0].x, p->v[0].y, p->v[p->nverts > 1 ? 2 : 0].x, p->v[p->nverts > 1 ? 2 : 0].y, p->w, p->h,
-               tx, ty, dep == 0 ? 4 : dep == 1 ? 8 : 16, (p->clut & 63) * 16, (p->clut >> 6) & 511,
-               p->v[0].u, p->v[0].v, p->v[p->nverts > 1 ? 2 : 0].u, p->v[p->nverts > 1 ? 2 : 0].v);
+               tx, ty, dep == 0 ? 4 : dep == 1 ? 8 : 16, (p->clut & 63) * 16, (p->clut >> 6) & 1023,
+               p->v[0].u, p->v[0].v, p->v[p->nverts > 1 ? 2 : 0].u, p->v[p->nverts > 1 ? 2 : 0].v,
+               p->clip_x0, p->clip_y0, p->clip_x1, p->clip_y1);
     }
     if (g_gpu_backend.prim) g_gpu_backend.prim(p);
+}
+
+/* A triangle with a corner far off screen or behind the camera, which only the widescreen view shows (gte.c,
+   wide_keep): clip it to the drawing area plus a margin and draw the pieces. Colors and texture coordinates follow the
+   true perspective. */
+typedef struct { double x, y, z, a[5]; } WideV;
+int gte_addr_wide(uint32_t phys, uint32_t val, float h[3], int *ofx);
+static void emit_wide(GpuPrim *p, const GpuVertex *const src[3], float h[3][3]) {
+    WideV in[10], out[10];
+    int n = 3;
+    double b[4] = {dax0 - 32, dax1 + 32, day0 - 32, day1 + 32};
+    for (int i = 0; i < 3; i++) {
+        const GpuVertex *v = src[i];
+        in[i] = (WideV){h[i][0] + (double)offx * h[i][2], h[i][1] + (double)offy * h[i][2], h[i][2], {v->r, v->g, v->b, v->u, v->v}};
+    }
+    for (int e = 0; e < 5 && n >= 3; e++) {   /* near plane, left, right, top, bottom */
+        int m = 0;
+        double d[10];
+        for (int i = 0; i < n; i++)
+            d[i] = e == 0 ? in[i].z - 1 : e == 1 ? in[i].x - b[0] * in[i].z : e == 2 ? b[1] * in[i].z - in[i].x
+                 : e == 3 ? in[i].y - b[2] * in[i].z : b[3] * in[i].z - in[i].y;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            if (d[i] >= 0) out[m++] = in[i];
+            if ((d[i] >= 0) != (d[j] >= 0)) {
+                double t = d[i] / (d[i] - d[j]);
+                WideV *o = &out[m++];
+                o->x = in[i].x + t * (in[j].x - in[i].x);
+                o->y = in[i].y + t * (in[j].y - in[i].y);
+                o->z = in[i].z + t * (in[j].z - in[i].z);
+                for (int k = 0; k < 5; k++) o->a[k] = in[i].a[k] + t * (in[j].a[k] - in[i].a[k]);
+            }
+        }
+        n = m;
+        memcpy(in, out, sizeof in);
+    }
+    if (n < 3) return;
+    GpuVertex g[10];
+    for (int i = 0; i < n; i++) {
+        double x = in[i].x / in[i].z, y = in[i].y / in[i].z;
+        int ix = (int)floor(x), iy = (int)floor(y);
+        g[i].x = (int16_t)ix; g[i].y = (int16_t)iy;
+        g[i].fx = (int16_t)((x - ix) * 256); g[i].fy = (int16_t)((y - iy) * 256);
+        g[i].r = (uint8_t)(in[i].a[0] + 0.5); g[i].g = (uint8_t)(in[i].a[1] + 0.5); g[i].b = (uint8_t)(in[i].a[2] + 0.5);
+        g[i].u = (uint8_t)(in[i].a[3] + 0.5); g[i].v = (uint8_t)(in[i].a[4] + 0.5);
+    }
+    for (int i = 1; i + 1 < n; i++) {
+        p->v[0] = g[0]; p->v[1] = g[i]; p->v[2] = g[i + 1];
+        emit(p);
+    }
 }
 
 static void do_polygon(void) {
@@ -197,6 +252,26 @@ static void do_polygon(void) {
         }
     }
     poly_ofx = poly_tag ? gte_ofx_of(v, n) : 0x7FFF;
+    if (g_gte_xscale != 4096) {
+        float h[4][3];
+        int keep = 0, i, ofx = 0;
+        for (i = 0; i < n; i++) {
+            int r = gte_addr_wide(cmd_addr[xyk[i]], cmd[xyk[i]], h[i], &ofx);
+            if (!r) break;
+            keep |= r == 2;
+        }
+        if (i == n && keep) {
+            poly_tag = 1; poly_ofx = ofx + offx;
+            for (int q = 0; q < n - 2; q++) {
+                const GpuVertex *tv[3] = {&v[q], &v[q + 1], &v[q + 2]};
+                float th[3][3];
+                memcpy(th, h[q], sizeof th);
+                emit_wide(&p, tv, th);
+            }
+            poly_tag = -1;
+            return;
+        }
+    }
     /* Sub-pixel position for the exactly matched vertices of 3D polygons only. 2D polygons whose corners happen
        to land on a projected point (the US title logo, Stage 1's 240 one-line wave strips, which copy the
        screen at 16bpp) got random offsets from unrelated geometry: seams on the logo, a choppy wave. */
@@ -249,7 +324,7 @@ static void do_rect(void) {
 }
 
 static void vram_put(int x, int y, uint16_t pix) {
-    x &= 1023; y &= 511;
+    x &= 1023; y &= 1023;
     uint16_t *d = &g_vram[y * 1024 + x];
     if (mask_check && (*d & 0x8000)) return;
     *d = pix | (mask_set ? 0x8000 : 0);
@@ -269,12 +344,12 @@ static void gp0_exec(void) {
     if (op >= 0x60 && op < 0x80) { do_rect(); return; }
     switch (op) {
     case 0x02: { /* fill rectangle (ignores mask/draw area) */
-        int x = cmd[1] & 0x3F0, y = (cmd[1] >> 16) & 0x1FF;
+        int x = cmd[1] & 0x3F0, y = (cmd[1] >> 16) & 0x3FF;
         int w = ((cmd[2] & 0x3FF) + 15) & ~15, h = (cmd[2] >> 16) & 0x1FF;
         uint32_t c = cmd[0];
         uint16_t pix = (uint16_t)(((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10));
         for (int j = 0; j < h; j++)
-            for (int i = 0; i < w; i++) g_vram[((y + j) & 511) * 1024 + ((x + i) & 1023)] = pix;
+            for (int i = 0; i < w; i++) g_vram[((y + j) & 1023) * 1024 + ((x + i) & 1023)] = pix;
         if (g_gpu_backend.fill) g_gpu_backend.fill(x, y, w, h, c & 0xFFFFFF);
         break;
     }
@@ -287,24 +362,28 @@ static void gp0_exec(void) {
     case 0xE6: mask_set = cmd[0] & 1; mask_check = (cmd[0] >> 1) & 1; break;
     default:
         if (op >= 0x80 && op < 0xA0) { /* VRAM -> VRAM */
-            int sx = cmd[1] & 0x3FF, sy = (cmd[1] >> 16) & 0x1FF;
-            int dx = cmd[2] & 0x3FF, dy = (cmd[2] >> 16) & 0x1FF;
+            int sx = cmd[1] & 0x3FF, sy = (cmd[1] >> 16) & 0x3FF;
+            int dx = cmd[2] & 0x3FF, dy = (cmd[2] >> 16) & 0x3FF;
             int w = ((cmd[3] - 1) & 0x3FF) + 1, h = (((cmd[3] >> 16) - 1) & 0x1FF) + 1;
             for (int j = 0; j < h; j++)
                 for (int i = 0; i < w; i++)
-                    vram_put(dx + i, dy + j, g_vram[((sy + j) & 511) * 1024 + ((sx + i) & 1023)]);
+                    vram_put(dx + i, dy + j, g_vram[((sy + j) & 1023) * 1024 + ((sx + i) & 1023)]);
             if (g_gpu_backend.vram_copy) g_gpu_backend.vram_copy(sx, sy, dx, dy, w, h);
         } else if (op >= 0xA0 && op < 0xC0) { /* CPU -> VRAM */
             xf = XF_TO_VRAM;
-            xf_x = cmd[1] & 0x3FF; xf_y = (cmd[1] >> 16) & 0x1FF;
+            xf_x = cmd[1] & 0x3FF; xf_y = (cmd[1] >> 16) & 0x3FF;
             xf_w = ((cmd[2] - 1) & 0x3FF) + 1; xf_h = (((cmd[2] >> 16) - 1) & 0x1FF) + 1;
             xf_cx = xf_cy = 0;
             g_gpu_uploads++; g_gpu_upload_px += (uint32_t)(xf_w * xf_h);
-            { extern int g_gpu_log_uploads; if (g_gpu_log_uploads) rt_log("upload %dx%d at (%d,%d)", xf_w, xf_h, xf_x, xf_y); }
-            { static int n; if (g_gpu_uploads == 2000 && n++ < 2) rt_dump_stack("vram upload"); }
+            { extern int g_gpu_log_uploads; if (g_gpu_log_uploads) rt_log("upload %dx%d at (%d,%d) raw y %d", xf_w, xf_h, xf_x, xf_y, (int)((cmd[1] >> 16) & 0xFFFF)); }
+            {   /* UJL_UPLOAD_STACK=WxH@X,Y: guest stack at each upload of that rectangle */
+                static int init; static int sw = -1, sh, sxx, syy;
+                if (!init) { init = 1; const char *e = getenv("UJL_UPLOAD_STACK"); if (e) sscanf(e, "%dx%d@%d,%d", &sw, &sh, &sxx, &syy); }
+                if (xf_w == sw && xf_h == sh && xf_x == sxx && xf_y == syy) rt_dump_stack("upload");
+            }
         } else if (op >= 0xC0 && op < 0xE0) { /* VRAM -> CPU */
             xf = XF_FROM_VRAM;
-            xf_x = cmd[1] & 0x3FF; xf_y = (cmd[1] >> 16) & 0x1FF;
+            xf_x = cmd[1] & 0x3FF; xf_y = (cmd[1] >> 16) & 0x3FF;
             { static int n; if (n++ < 20) rt_log("gpu: VRAM->CPU readback %dx%d at (%d,%d)", ((cmd[2] - 1) & 0x3FF) + 1, (((cmd[2] >> 16) - 1) & 0x1FF) + 1, xf_x, xf_y); }
             xf_w = ((cmd[2] - 1) & 0x3FF) + 1; xf_h = (((cmd[2] >> 16) - 1) & 0x1FF) + 1;
             xf_rx = xf_ry = 0;
@@ -321,6 +400,7 @@ static void xf_pixel(uint16_t p) {
         if (++xf_cy >= xf_h) {
             xf = XF_NONE;
             if (g_gpu_backend.vram_write) g_gpu_backend.vram_write(xf_x, xf_y, xf_w, xf_h);
+            glyphs_uploaded(xf_x, xf_y, xf_w, xf_h);
         }
     }
 }
@@ -374,7 +454,7 @@ void gpu_gp1(uint32_t w) {
     case 0x03: disp_off = w & 1; g_gpu_display.enabled = !disp_off; break;
     case 0x04: dma_dir = w & 3; break;
     case 0x05: {
-        int ny = (w >> 10) & 0x1FF;
+        int ny = (w >> 10) & 0x3FF;
         {   /* UJL_FLIP_STATS: vblanks between display flips (30 fps games should show 2,2,2...) */
             static int st = -1, hist[8], n; static uint32_t lastf;
             if (st < 0) st = getenv("UJL_FLIP_STATS") != NULL;
@@ -385,6 +465,7 @@ void gpu_gp1(uint32_t w) {
                 if (++n % 300 == 0) { rt_log("flips: 1:%d 2:%d 3:%d 4+:%d", hist[1], hist[2], hist[3], hist[4] + hist[5] + hist[6] + hist[7]); memset(hist, 0, sizeof hist); }
             }
         }
+        if ((int)(w & 0x3FE) != g_gpu_display.disp_x || ny != g_gpu_display.disp_y) gte_display_flip();
         g_gpu_display.disp_x = w & 0x3FE; g_gpu_display.disp_y = ny; break;
     }
     case 0x06: g_gpu_display.x1 = w & 0xFFF; g_gpu_display.x2 = (w >> 12) & 0xFFF; break;
@@ -415,7 +496,7 @@ uint32_t gpu_read(void) {
     if (xf == XF_FROM_VRAM) {
         uint32_t v = 0;
         for (int k = 0; k < 2; k++) {
-            uint16_t p = g_vram[((xf_y + xf_ry) & 511) * 1024 + ((xf_x + xf_rx) & 1023)];
+            uint16_t p = g_vram[((xf_y + xf_ry) & 1023) * 1024 + ((xf_x + xf_rx) & 1023)];
             v |= (uint32_t)p << (16 * k);
             if (++xf_rx >= xf_w) { xf_rx = 0; if (++xf_ry >= xf_h) { xf = XF_NONE; break; } }
         }
@@ -443,5 +524,5 @@ uint32_t gpu_stat(void) {
 void gpu_vblank(void) { odd ^= 1; g_gpu_frame++; }
 
 void gpu_init(void) {
-    g_vram = (uint16_t *)calloc(1024 * 512, 2);
+    g_vram = (uint16_t *)calloc(1024 * 1024, 2);
 }

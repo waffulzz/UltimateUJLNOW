@@ -31,10 +31,11 @@ void rt_watch_hit(uint32_t phys, uint32_t val, int size) {
         if (!init) { init = 1; const char *e = getenv("PROBE_WATCH_SKIPPC"); if (e) skip = (uint32_t)strtoul(e, NULL, 16); }
         if (skip && g_cpu->r[31] == skip) return;
     }
-    {   /* PROBE_WATCH_JUMPS=1: only report writes that aren't the previous value + 1 (up to PROBE_WATCH_N) */
+    {   /* PROBE_WATCH_JUMPS=1: only report writes that aren't the previous value + 1; =2: only writes that change the
+           value (up to PROBE_WATCH_N) */
         static int init, jumps, maxn = 6; static uint32_t prev;
-        if (!init) { init = 1; jumps = getenv("PROBE_WATCH_JUMPS") != NULL; const char *e = getenv("PROBE_WATCH_N"); if (e) maxn = atoi(e); }
-        if (jumps) { uint32_t pv = prev; prev = val; if (val == pv + 1) return; }
+        if (!init) { init = 1; const char *j = getenv("PROBE_WATCH_JUMPS"); jumps = j ? atoi(j) : 0; const char *e = getenv("PROBE_WATCH_N"); if (e) maxn = atoi(e); }
+        if (jumps) { uint32_t pv = prev; prev = val; if (jumps == 1 ? val == pv + 1 : val == pv) return; }
         if (watch_hits++ >= maxn) { g_watch_lo = g_watch_hi = 0xFFFFFFFFu; return; }
         rt_log("watch: write%d [%06x] = %08x (prev %08x) ra=%08x", size * 8, phys, val, prev, g_cpu->r[31]);
         if (watch_hits > 3) return;

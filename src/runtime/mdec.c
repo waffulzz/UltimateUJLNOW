@@ -141,7 +141,9 @@ static void emit_mono(const int16_t *y) {
     }
 }
 
+uint32_t g_mdec_decodes;   /* bumped per decode: a movie is playing while it moves (Discord presence) */
 static void decode_all(void) {
+    g_mdec_decodes++;
     const uint16_t *src = in_buf, *end = in_buf + in_len;
     int16_t cr[64], cb[64], y0[64], y1[64], y2[64], y3[64];
     int16_t *ys[4] = {y0, y1, y2, y3};

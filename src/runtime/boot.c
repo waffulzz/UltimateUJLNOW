@@ -19,13 +19,31 @@ static CPU g_cpu_state;
 
 uint8_t *g_prog_rom; /* 4 MB program ROM image (ul1vera.2l/2p interleaved), mapped at 0x1fc00000 */
 
-static uint8_t *read_rom(const char *dir, const char *name, size_t want) {
-    char path[1024];
+/* A board ROM from the ROM folder; the name's case may differ (sets extracted elsewhere). SDL_free the result. */
+typedef struct { const char *want; char found[256]; } RomName;
+static SDL_EnumerationResult SDLCALL match_rom(void *ud, const char *dir, const char *name) {
+    RomName *r = ud;
+    (void)dir;
+    if (SDL_strcasecmp(name, r->want)) return SDL_ENUM_CONTINUE;
+    SDL_strlcpy(r->found, name, sizeof r->found);
+    return SDL_ENUM_SUCCESS;
+}
+uint8_t *rom_load(const char *dir, const char *name, size_t *n) {
+    char path[2048];
     SDL_snprintf(path, sizeof path, "%s/%s", dir, name);
+    uint8_t *d = SDL_LoadFile(path, n);
+    if (d) return d;
+    RomName r = {name, ""};
+    if (!SDL_EnumerateDirectory(dir, match_rom, &r) || !r.found[0]) return NULL;
+    SDL_snprintf(path, sizeof path, "%s/%s", dir, r.found);
+    return SDL_LoadFile(path, n);
+}
+
+static uint8_t *read_rom(const char *dir, const char *name, size_t want) {
     size_t n = 0;
-    uint8_t *d = SDL_LoadFile(path, &n);
-    if (!d) { rt_log("cannot read %s: %s", path, SDL_GetError()); return NULL; }
-    if (n != want) { rt_log("%s: %zu bytes, expected %zu", path, n, want); SDL_free(d); return NULL; }
+    uint8_t *d = rom_load(dir, name, &n);
+    if (!d) { rt_log("cannot read %s in %s: %s", name, dir, SDL_GetError()); return NULL; }
+    if (n != want) { rt_log("%s: %zu bytes, expected %zu", name, n, want); SDL_free(d); return NULL; }
     return d;
 }
 
@@ -43,6 +61,7 @@ bool rt_boot(const char *rom_dir) {
     g_prog_rom = interleave(rom_dir, "ul1vera.2l", "ul1vera.2p", 0x200000);
     if (!g_prog_rom) return false;
     if (!board_flash_init(rom_dir)) return false;
+    glyphs_init(getenv("UJL_CONSOLE_DISC") ? getenv("UJL_CONSOLE_DISC") : g_console_disc);
     g_ram = (uint8_t *)calloc(PSX_RAM_SIZE, 1);
     uint32_t n = BOOT_COPY_SIZE;
     if (BOOT_COPY_DST + n > PSX_RAM_SIZE) n = PSX_RAM_SIZE - BOOT_COPY_DST;
@@ -64,6 +83,7 @@ bool rt_boot(const char *rom_dir) {
     mdec_init();
     bios_init(c);
     clock_init();
+    cdxa_open_disc(rom_dir);
     return true;
 }
 

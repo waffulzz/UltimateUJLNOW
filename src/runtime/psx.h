@@ -49,7 +49,7 @@ void gpu_gp1(uint32_t w);
 uint32_t gpu_read(void);
 uint32_t gpu_stat(void);
 void gpu_vblank(void);
-extern uint16_t *g_vram; /* 1024x512 16bpp */
+extern uint16_t *g_vram; /* 1024x1024 16bpp (System 12: 2 MB VRAM) */
 
 /* ---------- CD-ROM ---------- */
 uint8_t cd_read(uint32_t reg);
@@ -58,6 +58,10 @@ uint32_t cd_dma_read_word(void);
 bool disc_open(const char *path);
 bool disc_read_sector(uint32_t lba, uint8_t out[2352]);
 bool disc_find_file(const char *path, uint32_t *lba, uint32_t *size);
+/* any image, without touching the main disc; *data is malloc-ed */
+bool disc_image_pvd(const char *path, uint8_t pvd[2048]);
+bool disc_image_read_file(const char *path, const char *file, uint8_t **data, uint32_t *size);
+bool disc_image_has_file(const char *path, const char *file);
 
 /* ---------- SPU ---------- */
 uint16_t spu_read(uint32_t off);
@@ -67,6 +71,7 @@ uint32_t spu_dma_read(void);
 void spu_xa_push(const int16_t *lr, int frames, int rate, int stereo);
 
 /* ---------- MDEC ---------- */
+extern uint32_t g_mdec_decodes;   /* mdec.c: decode count */
 void mdec_write(uint32_t reg, uint32_t v);
 uint32_t mdec_read(uint32_t reg);
 void mdec_dma_in(uint32_t w);

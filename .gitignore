@@ -11,6 +11,9 @@
 *.mcd
 /roms/
 /extracted/
+# what the setup screen imports from a ZIP (ROMs and the CD)
+/arcade/
+ul1*.*
 
 # Build output, probe shots, logs
 /build/

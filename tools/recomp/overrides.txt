@@ -1,0 +1,27 @@
+# Native replacements and pre-hooks for the main program.
+# addr  runtime_function  [hex args...]   (addr@ovNN.bin scopes it to one overlay)
+# libetc VSync wait loop (v_wait): polls the vblank counter with an iteration-count timeout that expires long
+# before a vblank in recompiled code, so VSync(2) returned at once and the game logic ran several times a frame.
+8004b4f4  hle_vsync_wait  8007fda4 8004b59c 8004b58c   # counter, ChangeClearPad, ChangeClearRCnt
+# Ranking insert (score tables at 0x802c5680, 60 bytes each: five {name[4], u32 score, u32 level}); returns the
+# new entry's place or -1. Autoplay (autoplay.c) zeroes the score of a game it played so nothing is inserted.
+800344f8  hook_rank_insert
+# Coin option defaults for a blank EEPROM (+0x23 game cost, +0x24 continue cost, +0x25 free play): free play on.
+80031c48  filter_coin_defaults
+# Credit text (CREDIT n, FREE PLAY, INSERT COIN(S), CONTINUE ...): blanked while "Hide credit text" is on.
+8002d92c  filter_credit_text
+8002da34  filter_credit_text
+8002dbac  filter_credit_text
+8002dc80  filter_credit_text
+8002dcf0  filter_credit_text
+# Library matrix products: the game's routine runs as is, and gte.c remembers the unrounded result for drawing (no
+# jitter or gaps between the parts of a model). args: kind (0 rotations, 1 matrix * vector, 2 with translations), result reg
+80053f1c  filter_mtx  0 2     # MulMatrix0(a, b, out)
+800543cc  filter_mtx  0 0     # MulMatrix(a, b): a = a * b
+800544dc  filter_mtx  0 1     # MulMatrix2(a, b): b = a * b
+8005402c  filter_mtx  1 2     # ApplyMatrixLV(m, v, out)
+800514a8  filter_mtx  2 0     # GsMulCoord3(a, b): a = a * b
+80051428  filter_mtx  2 1     # GsMulCoord2(a, b): b = a * b
+# The title screen's per-frame drawing (called by the title routine 80312294 only): tells the frontend the title is up,
+# so it is shown at 4:3.
+80312114@ov00.bin  hook_title_frame

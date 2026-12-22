@@ -186,6 +186,12 @@ void cpu_invalid(CPU *c, uint32_t pc, uint32_t word);
 void call_indirect(CPU *c, uint32_t addr);
 void bios_call(CPU *c, uint32_t vector);
 void rt_safepoint(CPU *c);
+void hook_rank_insert(CPU *c, uint32_t fn);
+void hook_title_frame(CPU *c, uint32_t fn);
+int filter_coin_defaults(CPU *c, uint32_t fn);
+int filter_credit_text(CPU *c, uint32_t fn);
+int filter_mtx(CPU *c, uint32_t fn, uint32_t kind, uint32_t dst); /* gte.c: exact matrix products */
+void hle_vsync_wait(CPU *c, uint32_t counter_addr, uint32_t fn_clearpad, uint32_t fn_clearrcnt);
 
 uint32_t gte_read(CPU *c, int reg);       /* 0..31 data, 32..63 control */
 void gte_write(CPU *c, int reg, uint32_t v);
@@ -202,7 +208,13 @@ const char *rt_current_overlay_name(void);
 extern _Thread_local uint32_t g_shadow[SHADOW_MAX];
 extern _Thread_local int g_shadow_n;
 typedef int ShadowGuard;
-static inline ShadowGuard shadow_push(uint32_t a) { if (g_shadow_n < SHADOW_MAX) g_shadow[g_shadow_n] = a; return g_shadow_n++; }
+extern CPU *g_cpu;
+extern uint32_t g_count_fn;   /* debug: calls to this guest function are counted by first argument (a0, 0..3, other) */
+extern unsigned g_count_hits[5];
+static inline ShadowGuard shadow_push(uint32_t a) {
+    if (a == g_count_fn) { uint32_t a0 = g_cpu->r[4]; g_count_hits[a0 < 4 ? a0 : 4]++; }
+    if (g_shadow_n < SHADOW_MAX) g_shadow[g_shadow_n] = a; return g_shadow_n++;
+}
 static inline void shadow_pop(ShadowGuard *g) { g_shadow_n = *g; }
 #define TRACE_FN(a) ShadowGuard _sg __attribute__((cleanup(shadow_pop))) = shadow_push(a)
 void rt_dump_stack(const char *why);

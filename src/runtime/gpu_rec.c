@@ -47,7 +47,7 @@ static void rec_upload(int x, int y, int w, int h) {
     r->x = (int16_t)x; r->y = (int16_t)y; r->w = (int16_t)w; r->h = (int16_t)h;
     uint16_t *px = (uint16_t *)(r + 1);
     for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++) px[j * w + i] = g_vram[((y + j) & 511) * 1024 + ((x + i) & 1023)];
+        for (int i = 0; i < w; i++) px[j * w + i] = g_vram[((y + j) & 1023) * 1024 + ((x + i) & 1023)];
 }
 
 uint64_t g_soft_ns; /* host time in the software rasterizer (UJL_CD_STATS) */
@@ -107,7 +107,7 @@ void gpu_rec_vblank(void) {
         recording = 1;
         SDL_SetAtomicInt(&want_resync, 0);
         rec.len = 0;
-        rec_upload(0, 0, 1024, 512);          /* start from the current VRAM */
+        rec_upload(0, 0, 1024, 1024);          /* start from the current VRAM */
     }
     if (!on) {
         recording = 0;

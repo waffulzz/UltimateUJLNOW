@@ -60,15 +60,19 @@ class Analyzer:
                         break
         return out
 
-    def load_seeds(self, path):
+    def load_seeds(self, path, overlay=None):
         """Seeds file: one hex address per line ('#' comments). Used for continuation
-        entry points (e.g. setjmp return sites the BIOS custom exit resumes at)."""
+        entry points (e.g. setjmp return sites the BIOS custom exit resumes at) and functions reached only
+        through pointers. 'ADDR@OVNN.BIN' seeds that overlay instead of the main program."""
         if not path or not os.path.exists(path):
             return
         for line in open(path):
             line = line.split("#")[0].strip()
-            if line:
-                self.extra_seeds.add(int(line, 16))
+            if not line:
+                continue
+            addr, _, ov = line.partition("@")
+            if (ov.upper() or None) == (overlay.upper() if overlay else None):
+                self.extra_seeds.add(int(addr, 16))
 
     # ---------- seeds ----------
     def jal_targets(self):
